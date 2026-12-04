@@ -1,6 +1,6 @@
 ---
 name: codebuddy-executor
-description: Invoke the local CodeBuddy CLI (default model DeepSeek-V4.1-Flash, full-access mode) as an external execution subagent with stream-json live heartbeats, idle-timeout protection, and session-resumable recovery. Use when delegating implementation subtasks to CodeBuddy or resuming a CodeBuddy session.
+description: Delegate tasks to the local CodeBuddy CLI, run native multi-agent swarms, or resume a CodeBuddy session. Supports streaming progress, idle timeouts, and Git worktrees.
 ---
 
 # CodeBuddy Executor
@@ -87,6 +87,10 @@ For pure investigation, log analysis, or code review without risking edits:
 `CODEBUDDY_IS_SANDBOX=1` is enabled by default for full-access execution. If you want CodeBuddy to still block `HIGH/CRITICAL` commands for a cautious task, pass `--no-sandbox-full-pass` (or `--readonly` for pure read-only inspection).
 
 ## Delegation Best Practices
+
+For a requested native swarm, run `"$SCRIPT" --cwd "$repo" --swarm --teammate methods --teammate evaluation --prompt-file "$task_file" --timeout 900`. Map each teammate to a distinct assignment and output path in the brief, and let the lead integrate the results. If no `--teammate` names are supplied, the wrapper requires at least two completed native teammates.
+
+Check `swarm.members` for completion and the actual backend. Add `--require-independent` when separate OS processes are required. CodeBuddy 2.188.1 registered teammates as `in-process` during local testing. For recovery, use `resume_hint`, which preserves the original team, roster and lead session ID.
 
 1. **Self-contained briefs**: CodeBuddy does not share this conversation's history. Always include exact file paths, environment/venv paths, constraints, and the minimal verification command to run (avoid triggering full slow test suites unless required).
 2. **Right-sized scope**: Break large multi-phase work into 2–5 minute verifiable subtasks so each run finishes cleanly.

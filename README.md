@@ -7,6 +7,7 @@
 - **流式进度**：`--output-format stream-json`，实时输出工具调用与心跳
 - **空闲超时**：默认 180 秒无新事件才中止，避免长任务被误杀
 - **会话恢复**：超时后仍返回 `session_id` 与 `resume_hint`，可用 `-r` 续跑
+- **原生蜂群**：通过流式长连接等待具名队员结束，输出任务状态和实际后端
 - **隔离执行**：支持独立 git worktree（`-w`）和只读分析（`--readonly`）
 - **完整日志**：原始 JSONL 默认写入 `/tmp/codebuddy-executor/`
 
@@ -54,6 +55,19 @@ agy plugin install ./antigravity
 ## 版本包
 
 两个插件的版本包均可从 [GitHub Releases](https://github.com/llllllhui/codebuddy-executor-plugins/releases) 下载。解压后，Codex 版可将解压目录作为 `codex plugin marketplace add` 的参数，再执行上面的 `codex plugin add` 命令。Antigravity 版可将解压目录作为 `agy plugin install` 的参数。
+
+## 蜂群执行
+
+```bash
+./codex/skills/codebuddy-executor/scripts/run_codebuddy.sh \
+  --cwd "/path/to/workspace" \
+  --swarm --teammate methods --teammate evaluation \
+  --prompt-file "/path/to/brief.md" --timeout 900
+```
+
+将脚本路径中的 `codex` 改为 `antigravity` 即可在另一版本使用。任务单指定每位队员的章节或文件，由负责人汇总。未提供队员名时，至少需要两个队员完成任务。摘要里 `swarm.members` 列出各队员状态和运行后端，`swarm_unverified` 表示名单或完成状态未通过核验。
+
+`--require-independent` 要求每位队员均由独立进程运行，实际后端不满足时执行结果为 `swarm_backend_mismatch`。本机 CodeBuddy 2.188.1 的原生团队实测采用 `in-process`。超时后使用 `resume_hint`，它保留原团队名、队员名单和负责人会话。
 
 ## 默认行为
 

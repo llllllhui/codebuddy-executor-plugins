@@ -54,6 +54,10 @@ def parse_args():
     parser.add_argument("--no-default-guardrails", action="store_true")
     parser.add_argument("--no-sandbox-full-pass", action="store_true")
     parser.add_argument("--readonly", action="store_true")
+    parser.add_argument("--swarm", action="store_true", help="Run and verify a native CodeBuddy Agent Team")
+    parser.add_argument("--swarm-team", help="Team name (generated when omitted)")
+    parser.add_argument("--teammate", action="append", default=[], metavar="NAME", help="Required teammate (repeatable)")
+    parser.add_argument("--require-independent", action="store_true", help="Require every teammate to use a separate process")
     parser.add_argument("--raw-log", type=Path, metavar="PATH")
     parser.add_argument("--no-auto-log", action="store_true")
     parser.add_argument("--format", choices=("json", "text"), default="json")
@@ -68,10 +72,14 @@ def parse_args():
         parser.error("--worktree-branch requires --worktree")
     if args.prompt_file and args.prompt:
         parser.error("--prompt-file and a positional prompt are mutually exclusive")
+    if not args.swarm and (args.swarm_team or args.teammate or args.require_independent):
+        parser.error("Team options require --swarm")
+    if args.swarm and args.resume and not args.swarm_team:
+        parser.error("Resuming a swarm requires --swarm-team")
     return args
 
 
-def make_command(args, launch_dir):
+def make_command(args, launch_dir, team):
     if args.prompt_file:
         prompt = args.prompt_file.expanduser().read_text(encoding="utf-8")
     elif args.prompt:
@@ -105,7 +113,10 @@ def make_command(args, launch_dir):
     system_prompt = "\n\n".join(guardrails + args.append_system_prompt)
     if system_prompt:
         command.extend(("--append-system-prompt", system_prompt))
-    command.extend(("--", prompt))
+    if team:
+        team.prepare(command, env, prompt, "plan" if args.readonly else "bypassPermissions", args.resume)
+    else:
+        command.extend(("--", prompt))
     return command, env, full_pass
 
 
@@ -188,11 +199,12 @@ def signal_group(pid, signum):
         return False
 
 
-def monitor(proc, args, summary, log, started):
+def monitor(proc, args, summary, log, started, team):
     last_event = last_heartbeat = started
     hard_deadline = started + args.timeout if args.timeout else math.inf
     next_check = 0.2
     kill_deadline = None
+    shutdown_deadline = math.inf
     result = None
     buffers = {"events": bytearray(), "stderr": bytearray()}
 
@@ -212,6 +224,12 @@ def monitor(proc, args, summary, log, started):
         if not isinstance(event, dict):
             return
         last_event = time.monotonic()
+        if team:
+            update = team.observe(event)
+            if update:
+                progress(args, update)
+            if not team.is_lead(event):
+                return
         handle_event(event, summary, args)
         if event.get("type") == "result":
             result = event
@@ -219,14 +237,19 @@ def monitor(proc, args, summary, log, started):
     with selectors.DefaultSelector() as selector:
         selector.register(proc.stdout, selectors.EVENT_READ, "events")
         selector.register(proc.stderr, selectors.EVENT_READ, "stderr")
+        if team:
+            os.set_blocking(proc.stdin.fileno(), False)
+            selector.register(proc.stdin, selectors.EVENT_WRITE, "input")
         while True:
             now = time.monotonic()
             if proc.poll() is not None and not selector.get_map():
                 if kill_deadline is None or not signal_group(proc.pid, 0):
                     break
             idle_deadline = last_event + args.idle_timeout if args.idle_timeout else math.inf
-            if kill_deadline is None and now >= min(hard_deadline, idle_deadline):
-                reason = "hard_timeout" if hard_deadline <= idle_deadline else "idle_timeout"
+            deadlines = {"hard_timeout": hard_deadline, "idle_timeout": idle_deadline,
+                         "shutdown_timeout": shutdown_deadline}
+            reason = min(deadlines, key=deadlines.get)
+            if kill_deadline is None and now >= deadlines[reason]:
                 summary.update(timed_out=True, timeout_reason=reason)
                 progress(args, f"timeout reason={reason} session={summary['session_id'] or '-'} "
                                f"idle={now - last_event:.1f}s pgid={proc.pid}")
@@ -246,10 +269,15 @@ def monitor(proc, args, summary, log, started):
                     progress(args, f"alive session={summary['session_id'] or '-'} "
                                    f"idle={int(now - last_event)}s tools={summary['tool_calls']} "
                                    f"last={one_line(last)}")
-                deadline = min(hard_deadline, idle_deadline, heartbeat_due)
+                deadline = min(deadlines[reason], heartbeat_due)
 
             wait = min(next_check, max(0, deadline - time.monotonic()))
             for key, _ in selector.select(wait):
+                if key.data == "input":
+                    team.send(proc.stdin)
+                    if not team.input:
+                        selector.unregister(key.fileobj)
+                    continue
                 chunk = os.read(key.fd, 32768)
                 buffer = buffers[key.data]
                 if not chunk:
@@ -266,6 +294,8 @@ def monitor(proc, args, summary, log, started):
                 if key.data == "stderr" and len(buffers["stderr"]) > 32768:
                     handle_line("stderr", bytes(buffers["stderr"][:32768]))
                     buffers["stderr"].clear()
+            if team and not team.input and team.close_when_done(proc.stdin, result):
+                shutdown_deadline = time.monotonic() + 10
 
     if summary["timed_out"]:
         for channel, buffer in buffers.items():
@@ -275,7 +305,7 @@ def monitor(proc, args, summary, log, started):
     return result
 
 
-def resume_command(args, summary, launch_dir, full_pass):
+def resume_command(args, summary, launch_dir, full_pass, team):
     script = str(Path(sys.argv[1]).resolve())
     command = [script, "--cwd", summary["workdir"], "--model", summary["model"]]
     if args.readonly:
@@ -290,6 +320,8 @@ def resume_command(args, summary, launch_dir, full_pass):
         command.extend(("--add-dir", str(launch_dir / Path(directory).expanduser())))
     if args.no_auto_log:
         command.append("--no-auto-log")
+    if team:
+        command.extend(team.resume_flags())
     command.extend(("-r", summary["session_id"]))
     return shlex.join(command)
 
@@ -310,18 +342,24 @@ def main():
     full_pass = False
     exit_code = 1
     proc = None
+    team = None
     try:
-        command, env, full_pass = make_command(args, launch_dir)
+        if args.swarm:
+            sys.path.insert(0, str(Path(sys.argv[1]).resolve().parent))
+            from swarm import TeamRun
+            team = TeamRun(args.swarm_team, args.teammate, args.require_independent, args.resume)
+        command, env, full_pass = make_command(args, launch_dir, team)
         with contextlib.ExitStack() as stack:
             summary["raw_log"], log = open_log(args, stack)
             signal.signal(signal.SIGINT, interrupt)
             signal.signal(signal.SIGTERM, interrupt)
             started = time.monotonic()
-            proc = subprocess.Popen(command, cwd=launch_dir, env=env, stdin=subprocess.DEVNULL,
+            proc = subprocess.Popen(command, cwd=launch_dir, env=env,
+                                    stdin=subprocess.PIPE if team else subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     start_new_session=True, bufsize=0)
-            with proc.stdout, proc.stderr:
-                result = monitor(proc, args, summary, log, started)
+            with proc.stdout, proc.stderr, proc.stdin if team else contextlib.nullcontext():
+                result = monitor(proc, args, summary, log, started, team)
             if result is not None:
                 for field in ("subtype", "session_id", "duration_ms", "num_turns",
                               "usage", "permission_denials", "result"):
@@ -338,6 +376,11 @@ def main():
             else:
                 summary["ok"] = result.get("is_error") is False and proc.returncode == 0
                 exit_code = 0 if summary["ok"] else 1
+            if team:
+                summary["swarm"], issue = team.report()
+                if summary["ok"] and issue:
+                    summary.update(ok=False, subtype=issue)
+                    exit_code = 1
     except (OSError, ValueError) as error:
         if proc is not None:
             signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -357,8 +400,10 @@ def main():
 
     if summary["duration_ms"] is None:
         summary["duration_ms"] = round((time.monotonic() - started) * 1000)
-    if summary["session_id"] and not summary["ok"]:
-        summary["resume_hint"] = resume_command(args, summary, launch_dir, full_pass)
+    if team and "swarm" not in summary:
+        summary["swarm"], _ = team.report()
+    if summary["session_id"] and not summary["ok"] and summary["subtype"] != "swarm_backend_mismatch":
+        summary["resume_hint"] = resume_command(args, summary, launch_dir, full_pass, team)
     if summary["result"] is not None:
         value = summary["result"]
         rendered = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
@@ -369,6 +414,8 @@ def main():
     else:
         if summary["result"] is not None:
             print(summary["result"])
+        if team and not summary["ok"]:
+            print(f"Swarm status: {summary['subtype']}")
         if summary["resume_hint"]:
             print(f"Resume: {summary['resume_hint']}")
     return exit_code

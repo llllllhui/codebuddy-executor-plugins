@@ -21,6 +21,10 @@ PERMISSION_MODE="$DEFAULT_PERMISSION_MODE"
 SKIP_PERMISSIONS=1
 SANDBOX_FULL_PASS="${CODEBUDDY_EXECUTOR_SANDBOX_PASS:-1}"
 READONLY_MODE=0
+SWARM=0
+SWARM_TEAM=""
+REQUIRE_INDEPENDENT=0
+TEAMMATES=()
 WORKDIR="$(pwd)"
 RESUME_ID=""
 WORKTREE_SET=0
@@ -49,6 +53,10 @@ Options:
   --model <id>                    Model ID (default: deepseek-v4.1-flash)
   --permission-mode <mode>        Permission mode (default: bypassPermissions)
   --readonly                      Safe read-only mode (plan mode, no -y, no CODEBUDDY_IS_SANDBOX)
+  --swarm                         Run and verify a native CodeBuddy Agent Team
+  --swarm-team <name>             Team name (generated when omitted)
+  --teammate <name>               Required teammate (repeatable)
+  --require-independent           Require every teammate to use a separate process
   --sandbox-full-pass             Set CODEBUDDY_IS_SANDBOX=1 to bypass HIGH/CRITICAL prompts (default: enabled)
   --no-sandbox-full-pass          Disable CODEBUDDY_IS_SANDBOX=1 (keep HIGH/CRITICAL permission checks)
   -r, --resume <session_id>       Resume a previous CodeBuddy session
@@ -98,6 +106,22 @@ while [[ $# -gt 0 ]]; do
       READONLY_MODE=1
       SKIP_PERMISSIONS=0
       SANDBOX_FULL_PASS=0
+      shift
+      ;;
+    --swarm)
+      SWARM=1
+      shift
+      ;;
+    --swarm-team)
+      SWARM_TEAM="$2"
+      shift 2
+      ;;
+    --teammate)
+      TEAMMATES+=("$2")
+      shift 2
+      ;;
+    --require-independent)
+      REQUIRE_INDEPENDENT=1
       shift
       ;;
     --sandbox-full-pass)
@@ -200,6 +224,15 @@ if [[ "$FORMAT" != "json" && "$FORMAT" != "text" ]]; then
   exit 2
 fi
 
+if [[ "$SWARM" -eq 0 && ( -n "$SWARM_TEAM" || "$REQUIRE_INDEPENDENT" -eq 1 || ${#TEAMMATES[@]} -gt 0 ) ]]; then
+  echo "Error: team options require --swarm." >&2
+  exit 2
+fi
+if [[ "$SWARM" -eq 1 && -n "$RESUME_ID" && -z "$SWARM_TEAM" ]]; then
+  echo "Error: resuming a swarm requires --swarm-team." >&2
+  exit 2
+fi
+
 if [[ ! -d "$WORKDIR" ]]; then
   echo "Error: working directory does not exist: $WORKDIR" >&2
   exit 2
@@ -288,7 +321,7 @@ CMD+=("$PROMPT")
 
 SCRIPT_PATH="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 
-python3 - \
+exec python3 - \
   "$WORKDIR" \
   "$MODEL" \
   "$SANDBOX_FULL_PASS" \
@@ -300,9 +333,11 @@ python3 - \
   "$FORMAT" \
   "$RAW_LOG" \
   "$SCRIPT_PATH" \
+  "$SWARM" "$SWARM_TEAM" "$REQUIRE_INDEPENDENT" "$RESUME_ID" "${#TEAMMATES[@]}" ${TEAMMATES[@]+"${TEAMMATES[@]}"} \
   "${CMD[@]}" <<'PY'
 import json
 import os
+from pathlib import Path
 import select
 import shlex
 import signal
@@ -323,7 +358,9 @@ import time
     raw_log_path,
     script_path,
 ) = sys.argv[1:12]
-cmd = sys.argv[12:]
+swarm, swarm_team, require_independent, resume, teammate_count = sys.argv[12:17]
+command_start = 17 + int(teammate_count)
+cmd = sys.argv[command_start:]
 
 idle_timeout = float(idle_timeout_s)
 total_timeout = float(total_timeout_s)
@@ -334,6 +371,17 @@ env = os.environ.copy()
 env.pop("CODEBUDDY_IS_SANDBOX", None)
 if sandbox_pass == "1" and readonly_mode == "0":
     env["CODEBUDDY_IS_SANDBOX"] = "1"
+
+team = None
+if swarm == "1":
+    sys.path.insert(0, str(Path(script_path).resolve().parent))
+    from swarm import TeamRun
+    try:
+        team = TeamRun(swarm_team, sys.argv[17:command_start], require_independent == "1", resume or None)
+        team.prepare(cmd, env, cmd.pop(), cmd[cmd.index("--permission-mode") + 1], resume)
+    except ValueError as error:
+        print(f"Error: {error}", file=sys.stderr)
+        sys.exit(2)
 
 start_ts = time.monotonic()
 last_activity_ts = start_ts
@@ -383,7 +431,7 @@ proc = subprocess.Popen(
     cmd,
     cwd=workdir,
     env=env,
-    stdin=subprocess.DEVNULL,
+    stdin=subprocess.PIPE if team else subprocess.DEVNULL,
     stdout=subprocess.PIPE,
     stderr=subprocess.PIPE,
     start_new_session=True,
@@ -409,7 +457,7 @@ def terminate_process_group():
 
 
 state = {
-    "session_id": None,
+    "session_id": team.session_id if team else None,
     "model": requested_model,
     "events": 0,
     "tool_calls": 0,
@@ -429,6 +477,8 @@ stderr_fd = proc.stderr.fileno()
 os.set_blocking(stdout_fd, False)
 os.set_blocking(stderr_fd, False)
 open_fds = {stdout_fd, stderr_fd}
+if team:
+    os.set_blocking(proc.stdin.fileno(), False)
 
 
 def handle_stdout_line(line_str):
@@ -452,6 +502,12 @@ def handle_stdout_line(line_str):
     if not isinstance(evt, dict):
         return
 
+    if team:
+        update = team.observe(evt)
+        if update:
+            log_progress(update)
+        if not team.is_lead(evt):
+            return
     sid = evt.get("session_id")
     if sid and not state["session_id"]:
         state["session_id"] = sid
@@ -519,9 +575,24 @@ def drain_fd(fd):
     return b"".join(chunks), False
 
 
+shutdown_deadline = None
+interrupted = None
+
+
+def interrupt(signum, _frame):
+    raise InterruptedError(signum)
+
+
+if team:
+    signal.signal(signal.SIGINT, interrupt)
+    signal.signal(signal.SIGTERM, interrupt)
 try:
     while open_fds:
         now = time.monotonic()
+        if shutdown_deadline is not None and now >= shutdown_deadline:
+            state.update(timed_out=True, timeout_reason="shutdown_timeout")
+            terminate_process_group()
+            break
 
         if total_timeout > 0 and (now - start_ts) >= total_timeout:
             state["timed_out"] = True
@@ -552,7 +623,10 @@ try:
             )
             last_heartbeat_ts = now
 
-        ready, _, _ = select.select(list(open_fds), [], [], 1.0)
+        write_fds = [proc.stdin.fileno()] if team and team.input else []
+        ready, writable, _ = select.select(list(open_fds), write_fds, [], 0.5)
+        if writable:
+            team.send(proc.stdin)
         for fd in ready:
             data, eof = drain_fd(fd)
             if fd == stdout_fd:
@@ -589,6 +663,8 @@ try:
                         stderr_buf.clear()
                     open_fds.discard(fd)
 
+        if team and not team.input and team.close_when_done(proc.stdin, state["result_event"]):
+            shutdown_deadline = time.monotonic() + 10
         if proc.poll() is not None and not ready:
             # Final non-blocking drain after process exit
             for fd in list(open_fds):
@@ -614,7 +690,14 @@ try:
                             state["stderr_lines"].append(err_line)
                         stderr_buf.clear()
                     open_fds.discard(fd)
+except InterruptedError as error:
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    interrupted = error.args[0]
+    terminate_process_group()
 finally:
+    if team:
+        proc.stdin.close()
     if raw_log_fp is not None:
         raw_log_fp.close()
 
@@ -622,7 +705,12 @@ returncode = proc.wait()
 elapsed_ms = int((time.monotonic() - start_ts) * 1000)
 res = state["result_event"]
 
-if state["timed_out"]:
+if interrupted:
+    ok = False
+    subtype = "interrupted"
+    result_text = f"Interrupted by signal {interrupted}."
+    exit_code = 128 + interrupted
+elif state["timed_out"]:
     ok = False
     subtype = "timeout"
     result_text = ""
@@ -638,6 +726,11 @@ else:
     result_text = state["last_assistant_text"]
     exit_code = returncode if returncode != 0 else 1
 
+if team:
+    swarm_report, issue = team.report()
+    if ok and issue:
+        ok, subtype, exit_code = False, issue, 1
+
 resume_hint = None
 if state["session_id"]:
     resume_args = [script_path, "--cwd", workdir, "--model", requested_model]
@@ -647,6 +740,8 @@ if state["session_id"]:
         resume_args.extend(("--permission-mode", cmd[cmd.index("--permission-mode") + 1]))
         if sandbox_pass != "1":
             resume_args.append("--no-sandbox-full-pass")
+    if team:
+        resume_args.extend(team.resume_flags())
     resume_args.extend((
         "-r", state["session_id"],
         "Continue from where you left off, inspect current workspace state, and finish the remaining steps.",
@@ -669,9 +764,11 @@ summary = {
     "usage": (res.get("usage") if isinstance(res, dict) else None),
     "permission_denials": (res.get("permission_denials") if isinstance(res, dict) and res.get("permission_denials") is not None else []),
     "raw_log": raw_log_path or None,
-    "resume_hint": resume_hint if (state["timed_out"] or not ok) else None,
+    "resume_hint": resume_hint if not ok and subtype != "swarm_backend_mismatch" else None,
     "result": result_text,
 }
+if team:
+    summary["swarm"] = swarm_report
 
 if not ok and state["stderr_lines"]:
     summary["stderr_tail"] = state["stderr_lines"][-10:]
@@ -689,6 +786,8 @@ if out_format == "text":
             f"[TIMEOUT: {state['timeout_reason']}] session_id={state['session_id']} "
             f"last_tool={state['last_tool']}\n"
         )
+    if team and not ok:
+        print(f"Swarm status: {subtype}")
 else:
     sys.stdout.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
 sys.stdout.flush()

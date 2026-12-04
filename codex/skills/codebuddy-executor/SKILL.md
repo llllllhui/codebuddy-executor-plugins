@@ -1,6 +1,6 @@
 ---
 name: codebuddy-executor
-description: 用户要求让本机 CodeBuddy CLI 执行、检查或恢复 Codex 委派任务时使用。支持流式进度、独立 Git 工作树、只读计划和超时续跑。
+description: 用户要求让本机 CodeBuddy CLI 执行、检查或恢复委派任务时使用。支持原生蜂群多子代理、流式进度、独立 Git 工作树、只读计划和超时续跑。
 ---
 
 # CodeBuddy Executor
@@ -38,6 +38,19 @@ TASK
 ```
 
 `-w` 无名称时建议通过 heredoc 或 `--prompt-file` 传入任务，位置参数也可以写成 `-w -- '任务'`。如需额外目录，重复传入 `--add-dir`。相对目录按启动目录 `--cwd` 解析。
+
+## 原生蜂群
+
+用户要求蜂群、团队或每个子代理负责一个章节时，使用 `--swarm`。在任务单中明确队员与交付文件，每人只写自己的文件，由 CodeBuddy 主会话汇总，调用方验收。
+
+```bash
+"$executor" --cwd "$repo" --swarm --teammate methods --teammate evaluation \
+  --prompt-file "$task_file" --timeout 900
+```
+
+每个 `--teammate` 指定一个必须完成的队员。省略全部名字时，至少需要两个完成的原生队员。包装器通过流式长连接等待主会话和后台任务完成，然后核对团队记录。在摘要中查看 `swarm.members` 的状态、恢复标识和实际后端。只有队员运行后端均为独立进程时，`swarm.independent_processes` 才为真。如果任务明确要求独立进程，追加 `--require-independent`，后端不合适时返回 `swarm_backend_mismatch`。CodeBuddy 2.188.1 本机实测会把该路径的队员登记为 `in-process`。
+
+超时或队员漏派时，优先检查现有交付物和摘要中的 `swarm`，然后使用 `resume_hint`。续跑保留原团队名、队员名单和主会话 ID。不要把队员的会话 ID 用作团队负责人的恢复 ID。
 
 ## 只读检查
 

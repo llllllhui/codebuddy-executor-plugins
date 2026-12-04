@@ -1,9 +1,9 @@
 {
   "name": "codebuddy-executor",
   "displayName": "CodeBuddy Executor",
-  "description": "Delegate coding, debugging, and verification subtasks to the local CodeBuddy CLI (default: DeepSeek-V4.1-Flash, full-access mode) as an external execution subagent.",
+  "description": "Delegate tasks and run native agent swarms in the local CodeBuddy CLI with streaming progress and teammate verification.",
   "logo": "assets/logo.svg",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "suggestedPrompts": [
     "Delegate implementing this feature to CodeBuddy and review the diff",
     "Use CodeBuddy in an isolated git worktree to fix the failing tests",

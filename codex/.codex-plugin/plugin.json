@@ -1,12 +1,12 @@
 {
   "name": "codebuddy-executor",
-  "version": "1.0.0",
-  "description": "调用本机 CodeBuddy 执行 Codex 委派任务，支持实时进度和会话恢复。",
+  "version": "1.1.0",
+  "description": "调用本机 CodeBuddy 执行 Codex 委派任务，支持原生蜂群、实时进度和会话恢复。",
   "skills": "./skills/",
   "interface": {
     "displayName": "CodeBuddy Executor",
     "shortDescription": "委派任务给本机 CodeBuddy",
-    "longDescription": "将范围明确的 Codex 任务交给本机 CodeBuddy 执行。支持工作树、只读计划、流式进度和空闲超时恢复。",
+    "longDescription": "将范围明确的 Codex 任务交给本机 CodeBuddy 执行。支持原生蜂群和队员状态核验，也支持工作树、只读计划、流式进度和空闲超时恢复。",
     "category": "Developer Tools",
     "logo": "./assets/logo.svg",
     "composerIcon": "./assets/logo.svg"
