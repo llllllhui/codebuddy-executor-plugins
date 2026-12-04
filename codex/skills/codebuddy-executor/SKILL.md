@@ -1,0 +1,64 @@
+---
+name: codebuddy-executor
+description: 用户要求让本机 CodeBuddy CLI 执行、检查或恢复 Codex 委派任务时使用。支持流式进度、独立 Git 工作树、只读计划和超时续跑。
+---
+
+# CodeBuddy Executor
+
+主 Agent 负责规划、拆分和注入任务上下文。CodeBuddy 负责按任务单执行。涉及代码修改时，主 Agent 必须在实际工作目录独立检查 `git status --short`、`git diff`（包括 staged diff 和新增文件），并运行或复核对应测试，完成验收后再汇报。禁止跳过 diff 或测试验收。禁止裸跑 `codebuddy --output-format json`。通过本 Skill 同目录的 `scripts/run_codebuddy.sh` 调用，优先只读取一行摘要，必要时按事件类型检索 `raw_log`。
+
+启动前确认 `PATH` 中有已登录的 `codebuddy` 及 Python 3.8+。默认模型为 `deepseek-v4.1-flash`。默认执行同时设置 `--permission-mode bypassPermissions -y` 和子进程环境 `CODEBUDDY_IS_SANDBOX=1`。环境变量开启的是 CodeBuddy 的权限放行，执行范围由任务单限定。主 Agent 仅在用户授权的范围内委派。
+
+## 标准任务单
+
+把 `executor` 设为本次 Codex 加载的 `SKILL.md` 同目录下 `scripts/run_codebuddy.sh` 的绝对路径。把 `repo` 设为目标目录的绝对路径。用支持长时间等待的命令工具运行。
+
+```bash
+"$executor" --cwd "$repo" <<'TASK'
+目标
+- 描述要完成的修改和可验证的结果。
+
+上下文与范围
+- 列出相关文件、入口、项目既有约定和允许修改的目录。
+- 列出必须保持的行为。未经明确要求不要提交或推送。
+
+验收
+- 列出可运行的具体测试命令和预期结果。
+- 结尾汇报改动文件、实际测试结果和遗留问题。
+TASK
+```
+
+## 并行工作树
+
+将不同任务交给独立命令会话，每个任务使用唯一工作树名和明确的基线分支。使用摘要里的 `workdir` 做独立 diff 和测试验收。主 Agent 负责后续整合。
+
+```bash
+"$executor" --cwd "$repo" -w task-a --worktree-branch main --prompt-file "$task_a"
+"$executor" --cwd "$repo" -w task-b --worktree-branch main --prompt-file "$task_b"
+```
+
+`-w` 无名称时建议通过 heredoc 或 `--prompt-file` 传入任务，位置参数也可以写成 `-w -- '任务'`。如需额外目录，重复传入 `--add-dir`。相对目录按启动目录 `--cwd` 解析。
+
+## 只读检查
+
+```bash
+"$executor" --cwd "$repo" --readonly <<'TASK'
+检查项目入口及测试覆盖，给出具体文件和改动方案。仅做只读分析，不要更改文件。
+TASK
+```
+
+`--readonly` 使用 CodeBuddy 的 `plan` 模式，并移除 `-y` 与子进程的 `CODEBUDDY_IS_SANDBOX`。如仅需关闭沙箱权限放行，使用 `--no-sandbox-full-pass` 或设置 `CODEBUDDY_EXECUTOR_SANDBOX_PASS=0`。两者都保留 `bypassPermissions -y`。使用 `--no-default-guardrails` 可关闭默认追加的护栏。
+
+## 超时后续跑
+
+默认空闲超时 180 秒，收到新 JSON 事件即重新计时。使用 `--idle-timeout 0` 关闭空闲超时，使用 `--timeout` 设置总时限。心跳默认 30 秒，可用 `--heartbeat` 或 `CODEBUDDY_EXECUTOR_HEARTBEAT` 调整。进度和心跳写入 stderr，`--quiet` 关闭进度。原始 JSONL 默认写入 `/tmp/codebuddy-executor/`，可用 `--raw-log` 指定文件，或用 `--no-auto-log` 关闭自动日志。
+
+退出码是 `124` 且本次已有进展时，先检查工作目录和摘要中的 `session_id`、`last_tool` 与 `last_assistant_text`，优先在同一工作目录用 `-r` 续跑一次。可复制摘要中的 `resume_hint` 后补上续跑任务单。工作树已创建时，使用已有工作树的路径。
+
+```bash
+"$executor" --cwd "$previous_workdir" -r "$session_id" <<'TASK'
+从上次进度继续。先检查已有改动及测试现场，再完成剩余验收。避免重复执行已经生效的操作。
+TASK
+```
+
+若没有可恢复的会话或续跑仍然失败，先验收现有改动和日志，再根据剩余任务决定如何继续。

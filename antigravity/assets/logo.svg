@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <defs>
+    <linearGradient id="bgGrad" x1="26" y1="26" x2="230" y2="230" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="55%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#172554"/>
+    </linearGradient>
+    <linearGradient id="borderGrad" x1="26" y1="26" x2="230" y2="230" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.85"/>
+      <stop offset="50%" stop-color="#6366F1" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#22D3EE" stop-opacity="0.85"/>
+    </linearGradient>
+    <linearGradient id="chevronGrad" x1="64" y1="84" x2="128" y2="172" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67E8F9"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+    <linearGradient id="boltGrad" x1="144" y1="70" x2="196" y2="188" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FEF08A"/>
+      <stop offset="45%" stop-color="#FACC15"/>
+      <stop offset="100%" stop-color="#F97316"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded-square badge with ~10% transparent margin on all four sides -->
+  <rect x="26" y="26" width="204" height="204" rx="46" fill="url(#bgGrad)"/>
+  <rect x="28.5" y="28.5" width="199" height="199" rx="43.5" stroke="url(#borderGrad)" stroke-width="5"/>
+
+  <!-- Terminal chevron ">" -->
+  <path d="M66 86L112 126L66 166" stroke="url(#chevronGrad)" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Terminal command bar "_" -->
+  <path d="M96 176H126" stroke="#93C5FD" stroke-width="14" stroke-linecap="round"/>
+
+  <!-- High-contrast Flash lightning bolt symbolizing fast execution -->
+  <path d="M178 66L138 128H168L152 188L200 116H170L178 66Z" fill="url(#boltGrad)" stroke="#FEF9C3" stroke-width="2.5" stroke-linejoin="round"/>
+</svg>
