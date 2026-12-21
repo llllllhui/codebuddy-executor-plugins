@@ -1,795 +1,438 @@
 #!/usr/bin/env bash
-set -euo pipefail
-
-# Wrapper for invoking local CodeBuddy CLI as an execution subagent.
-# Defaults:
-#   - model: deepseek-v4.1-flash
-#   - permissions: bypassPermissions + -y + CODEBUDDY_IS_SANDBOX=1
-#   - streaming: --output-format stream-json with live stderr heartbeats & JSONL log
-#   - timeout: idle-timeout=180s (resets on every stream event), total timeout=0 (unlimited)
-#   - recovery: preserves session_id, last_tool, and last_assistant_text even on timeout (exit 124)
-
-DEFAULT_MODEL="${CODEBUDDY_EXECUTOR_MODEL:-deepseek-v4.1-flash}"
-DEFAULT_PERMISSION_MODE="${CODEBUDDY_EXECUTOR_PERMISSION_MODE:-bypassPermissions}"
-DEFAULT_IDLE_TIMEOUT="${CODEBUDDY_EXECUTOR_IDLE_TIMEOUT:-180}"
-DEFAULT_TOTAL_TIMEOUT="${CODEBUDDY_EXECUTOR_TIMEOUT:-0}"
-DEFAULT_HEARTBEAT="${CODEBUDDY_EXECUTOR_HEARTBEAT:-30}"
-DEFAULT_GUARDRAIL_PROMPT="You are acting as an execution subagent delegated by a coordinator agent. Stay strictly within the requested scope. Do NOT run git commit or git push unless explicitly instructed in the task. End your response with a concise summary listing: (1) files changed, (2) commands/tests run and their results, and (3) any remaining issues or blockers."
-
-MODEL="$DEFAULT_MODEL"
-PERMISSION_MODE="$DEFAULT_PERMISSION_MODE"
-SKIP_PERMISSIONS=1
-SANDBOX_FULL_PASS="${CODEBUDDY_EXECUTOR_SANDBOX_PASS:-1}"
-READONLY_MODE=0
-SWARM=0
-SWARM_TEAM=""
-REQUIRE_INDEPENDENT=0
-TEAMMATES=()
-WORKDIR="$(pwd)"
-RESUME_ID=""
-WORKTREE_SET=0
-WORKTREE_NAME=""
-WORKTREE_BRANCH=""
-FORMAT="json" # json (compact summary) | text
-RAW_LOG=""
-NO_AUTO_LOG=0
-TIMEOUT_SEC="$DEFAULT_TOTAL_TIMEOUT"
-IDLE_TIMEOUT_SEC="$DEFAULT_IDLE_TIMEOUT"
-HEARTBEAT_SEC="$DEFAULT_HEARTBEAT"
-QUIET=0
-PROMPT_FILE=""
-NO_DEFAULT_GUARDRAILS=0
-APPEND_SYSTEM_PROMPTS=()
-ADD_DIRS=()
-EXTRA_ARGS=()
-POSITIONAL=()
-
-usage() {
-  cat <<'EOF'
-Usage: run_codebuddy.sh [options] [prompt]
-
-Options:
-  --cwd <dir>                     Working directory for CodeBuddy (default: current directory)
-  --model <id>                    Model ID (default: deepseek-v4.1-flash)
-  --permission-mode <mode>        Permission mode (default: bypassPermissions)
-  --readonly                      Safe read-only mode (plan mode, no -y, no CODEBUDDY_IS_SANDBOX)
-  --swarm                         Run and verify a native CodeBuddy Agent Team
-  --swarm-team <name>             Team name (generated when omitted)
-  --teammate <name>               Required teammate (repeatable)
-  --require-independent           Require every teammate to use a separate process
-  --sandbox-full-pass             Set CODEBUDDY_IS_SANDBOX=1 to bypass HIGH/CRITICAL prompts (default: enabled)
-  --no-sandbox-full-pass          Disable CODEBUDDY_IS_SANDBOX=1 (keep HIGH/CRITICAL permission checks)
-  -r, --resume <session_id>       Resume a previous CodeBuddy session
-  -w, --worktree [name]           Run inside an isolated git worktree (optional name)
-  --worktree-branch <branch>      Base branch for --worktree
-  --add-dir <dir>                 Extra directory accessible to tools (repeatable)
-  --append-system-prompt <text>   Append extra system instructions (repeatable)
-  --no-default-guardrails         Disable built-in subagent guardrail system prompt
-  --prompt-file <path>            Read task prompt from file
-  --format <json|text>            Final stdout format (default: json)
-  --raw-log <path>                Stream raw JSONL events to this path (default: auto temp log under /tmp/codebuddy-executor/)
-  --no-auto-log                   Do not keep an automatic JSONL log file unless --raw-log is given
-  --idle-timeout <seconds>        Abort if no stream event arrives for N seconds (default: 180; 0 = disabled)
-  --timeout <seconds>             Hard total timeout in seconds (default: 0 = unlimited)
-  --heartbeat <seconds>           Periodic liveness heartbeat interval on stderr when waiting (default: 30; 0 = disabled)
-  --quiet                         Suppress live progress & heartbeat lines on stderr
-  --                              Pass remaining arguments directly to codebuddy
-  -h, --help                      Show this help
-
-Prompt input priority:
-  1. --prompt-file <path>
-  2. Positional prompt argument(s)
-  3. Standard input (stdin)
-
-Exit codes:
-  0    Success (ok=true)
-  124  Timed out (idle_timeout or total_timeout); stdout still contains compact JSON with session_id for -r resume
-  1    Execution error or model error
-EOF
-}
-
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --cwd)
-      WORKDIR="$2"
-      shift 2
-      ;;
-    --model)
-      MODEL="$2"
-      shift 2
-      ;;
-    --permission-mode)
-      PERMISSION_MODE="$2"
-      shift 2
-      ;;
-    --readonly)
-      READONLY_MODE=1
-      SKIP_PERMISSIONS=0
-      SANDBOX_FULL_PASS=0
-      shift
-      ;;
-    --swarm)
-      SWARM=1
-      shift
-      ;;
-    --swarm-team)
-      SWARM_TEAM="$2"
-      shift 2
-      ;;
-    --teammate)
-      TEAMMATES+=("$2")
-      shift 2
-      ;;
-    --require-independent)
-      REQUIRE_INDEPENDENT=1
-      shift
-      ;;
-    --sandbox-full-pass)
-      SANDBOX_FULL_PASS=1
-      shift
-      ;;
-    --no-sandbox-full-pass)
-      SANDBOX_FULL_PASS=0
-      shift
-      ;;
-    -r|--resume)
-      RESUME_ID="$2"
-      shift 2
-      ;;
-    -w|--worktree)
-      WORKTREE_SET=1
-      if [[ $# -ge 2 && "$2" != -* ]]; then
-        WORKTREE_NAME="$2"
-        shift 2
-      else
-        shift
-      fi
-      ;;
-    --worktree-branch)
-      WORKTREE_BRANCH="$2"
-      shift 2
-      ;;
-    --add-dir)
-      ADD_DIRS+=("$2")
-      shift 2
-      ;;
-    --append-system-prompt)
-      APPEND_SYSTEM_PROMPTS+=("$2")
-      shift 2
-      ;;
-    --no-default-guardrails)
-      NO_DEFAULT_GUARDRAILS=1
-      shift
-      ;;
-    --prompt-file)
-      PROMPT_FILE="$2"
-      shift 2
-      ;;
-    --format)
-      FORMAT="$2"
-      shift 2
-      ;;
-    --raw-log)
-      RAW_LOG="$2"
-      shift 2
-      ;;
-    --no-auto-log)
-      NO_AUTO_LOG=1
-      shift
-      ;;
-    --idle-timeout)
-      IDLE_TIMEOUT_SEC="$2"
-      shift 2
-      ;;
-    --timeout)
-      TIMEOUT_SEC="$2"
-      shift 2
-      ;;
-    --heartbeat)
-      HEARTBEAT_SEC="$2"
-      shift 2
-      ;;
-    --quiet)
-      QUIET=1
-      shift
-      ;;
-    --)
-      shift
-      EXTRA_ARGS+=("$@")
-      break
-      ;;
-    -h|--help)
-      usage
-      exit 0
-      ;;
-    *)
-      POSITIONAL+=("$1")
-      shift
-      ;;
-  esac
-done
-
-if ! command -v codebuddy >/dev/null 2>&1; then
-  echo "Error: 'codebuddy' CLI not found in PATH." >&2
-  exit 127
-fi
-
-if ! command -v python3 >/dev/null 2>&1; then
-  echo "Error: 'python3' is required for stream-json monitoring and timeout control." >&2
-  exit 127
-fi
-
-if [[ "$FORMAT" != "json" && "$FORMAT" != "text" ]]; then
-  echo "Error: --format must be 'json' or 'text', got '$FORMAT'." >&2
-  exit 2
-fi
-
-if [[ "$SWARM" -eq 0 && ( -n "$SWARM_TEAM" || "$REQUIRE_INDEPENDENT" -eq 1 || ${#TEAMMATES[@]} -gt 0 ) ]]; then
-  echo "Error: team options require --swarm." >&2
-  exit 2
-fi
-if [[ "$SWARM" -eq 1 && -n "$RESUME_ID" && -z "$SWARM_TEAM" ]]; then
-  echo "Error: resuming a swarm requires --swarm-team." >&2
-  exit 2
-fi
-
-if [[ ! -d "$WORKDIR" ]]; then
-  echo "Error: working directory does not exist: $WORKDIR" >&2
-  exit 2
-fi
-
-PROMPT=""
-if [[ -n "$PROMPT_FILE" ]]; then
-  if [[ ! -f "$PROMPT_FILE" ]]; then
-    echo "Error: prompt file not found: $PROMPT_FILE" >&2
-    exit 2
-  fi
-  PROMPT="$(cat "$PROMPT_FILE")"
-elif [[ ${#POSITIONAL[@]} -gt 0 ]]; then
-  PROMPT="${POSITIONAL[*]}"
-elif [[ ! -t 0 ]]; then
-  PROMPT="$(cat)"
-else
-  echo "Error: no prompt provided. Pass positional text, --prompt-file, or stdin." >&2
-  usage >&2
-  exit 2
-fi
-
-if [[ -z "${PROMPT//[[:space:]]/}" ]]; then
-  echo "Error: prompt is empty." >&2
-  exit 2
-fi
-
-if [[ -z "$RAW_LOG" && "$NO_AUTO_LOG" -eq 0 ]]; then
-  AUTO_LOG_DIR="/tmp/codebuddy-executor"
-  mkdir -p "$AUTO_LOG_DIR"
-  RAW_LOG="${AUTO_LOG_DIR}/run-$(date +%Y%m%d-%H%M%S)-$$.jsonl"
-fi
-
-if [[ "$READONLY_MODE" -eq 1 ]]; then
-  PERMISSION_MODE="plan"
-fi
-CMD=(codebuddy -p --model "$MODEL" --permission-mode "$PERMISSION_MODE" --output-format stream-json)
-
-if [[ "$SKIP_PERMISSIONS" -eq 1 && "$READONLY_MODE" -eq 0 ]]; then
-  CMD+=(-y)
-fi
-
-if [[ -n "$RESUME_ID" ]]; then
-  CMD+=(-r "$RESUME_ID")
-fi
-
-if [[ "$WORKTREE_SET" -eq 1 ]]; then
-  if [[ -n "$WORKTREE_NAME" ]]; then
-    CMD+=(-w "$WORKTREE_NAME")
-  else
-    CMD+=(-w)
-  fi
-  if [[ -n "$WORKTREE_BRANCH" ]]; then
-    CMD+=(--worktree-branch "$WORKTREE_BRANCH")
-  fi
-fi
-
-if [[ ${#ADD_DIRS[@]} -gt 0 ]]; then
-  for d in "${ADD_DIRS[@]}"; do
-    CMD+=(--add-dir "$d")
-  done
-fi
-
-COMBINED_SYS_PROMPT=""
-if [[ "$NO_DEFAULT_GUARDRAILS" -eq 0 ]]; then
-  COMBINED_SYS_PROMPT="$DEFAULT_GUARDRAIL_PROMPT"
-fi
-if [[ ${#APPEND_SYSTEM_PROMPTS[@]} -gt 0 ]]; then
-  for s in "${APPEND_SYSTEM_PROMPTS[@]}"; do
-    if [[ -n "$COMBINED_SYS_PROMPT" ]]; then
-      COMBINED_SYS_PROMPT+=$'\n\n'"$s"
-    else
-      COMBINED_SYS_PROMPT="$s"
-    fi
-  done
-fi
-if [[ -n "$COMBINED_SYS_PROMPT" ]]; then
-  CMD+=(--append-system-prompt "$COMBINED_SYS_PROMPT")
-fi
-
-if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
-  CMD+=("${EXTRA_ARGS[@]}")
-fi
-
-CMD+=("$PROMPT")
-
-SCRIPT_PATH="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
-
-exec python3 - \
-  "$WORKDIR" \
-  "$MODEL" \
-  "$SANDBOX_FULL_PASS" \
-  "$READONLY_MODE" \
-  "$IDLE_TIMEOUT_SEC" \
-  "$TIMEOUT_SEC" \
-  "$HEARTBEAT_SEC" \
-  "$QUIET" \
-  "$FORMAT" \
-  "$RAW_LOG" \
-  "$SCRIPT_PATH" \
-  "$SWARM" "$SWARM_TEAM" "$REQUIRE_INDEPENDENT" "$RESUME_ID" "${#TEAMMATES[@]}" ${TEAMMATES[@]+"${TEAMMATES[@]}"} \
-  "${CMD[@]}" <<'PY'
+# Pass the supervisor on fd 3 so fd 0 can still carry the caller's prompt.
+exec python3 -c 'import os; exec(compile(os.fdopen(3, "rb").read(), "<codebuddy-supervisor>", "exec"))' "$0" "$@" 3<<'PY'
+import argparse
+import contextlib
+import datetime
 import json
+import math
 import os
 from pathlib import Path
-import select
+import re
+import selectors
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import time
 
-(
-    workdir,
-    requested_model,
-    sandbox_pass,
-    readonly_mode,
-    idle_timeout_s,
-    total_timeout_s,
-    heartbeat_s,
-    quiet_s,
-    out_format,
-    raw_log_path,
-    script_path,
-) = sys.argv[1:12]
-swarm, swarm_team, require_independent, resume, teammate_count = sys.argv[12:17]
-command_start = 17 + int(teammate_count)
-cmd = sys.argv[command_start:]
 
-idle_timeout = float(idle_timeout_s)
-total_timeout = float(total_timeout_s)
-heartbeat_interval = float(heartbeat_s)
-quiet = quiet_s == "1"
-
-env = os.environ.copy()
-env.pop("CODEBUDDY_IS_SANDBOX", None)
-if sandbox_pass == "1" and readonly_mode == "0":
-    env["CODEBUDDY_IS_SANDBOX"] = "1"
-
-team = None
-if swarm == "1":
-    sys.path.insert(0, str(Path(script_path).resolve().parent))
-    from swarm import TeamRun
-    try:
-        team = TeamRun(swarm_team, sys.argv[17:command_start], require_independent == "1", resume or None)
-        team.prepare(cmd, env, cmd.pop(), cmd[cmd.index("--permission-mode") + 1], resume)
-    except ValueError as error:
-        print(f"Error: {error}", file=sys.stderr)
-        sys.exit(2)
-
-start_ts = time.monotonic()
-last_activity_ts = start_ts
-last_heartbeat_ts = start_ts
-
-
-def fmt_elapsed(now=None):
-    if now is None:
-        now = time.monotonic()
-    sec = max(0, int(now - start_ts))
-    m, s = divmod(sec, 60)
-    return f"{m:02d}:{s:02d}"
-
-
-def log_progress(msg):
-    if not quiet:
-        sys.stderr.write(f"[codebuddy {fmt_elapsed()}] {msg}\n")
-        sys.stderr.flush()
-
-
-def truncate(text, limit=120):
-    text = " ".join(str(text).split())
-    if len(text) <= limit:
-        return text
-    return text[: limit - 1] + "…"
-
-
-def summarize_tool(name, inp):
-    if not isinstance(inp, dict):
-        return name
-    for key in ("command", "file_path", "path", "pattern", "query", "url", "description", "prompt"):
-        val = inp.get(key)
-        if val:
-            return f"{name}: {truncate(val, 90)}"
-    return name
-
-
-raw_log_fp = None
-if raw_log_path:
-    parent = os.path.dirname(raw_log_path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    log_fd = os.open(raw_log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    raw_log_fp = os.fdopen(log_fd, "w", encoding="utf-8", buffering=1)
-
-proc = subprocess.Popen(
-    cmd,
-    cwd=workdir,
-    env=env,
-    stdin=subprocess.PIPE if team else subprocess.DEVNULL,
-    stdout=subprocess.PIPE,
-    stderr=subprocess.PIPE,
-    start_new_session=True,
+DEFAULT_MODEL = "hy4flash"
+DEFAULT_PERMISSION_MODE = os.environ.get("CODEBUDDY_EXECUTOR_PERMISSION_MODE") or "bypassPermissions"
+GUARDRAILS = (
+    "You are the execution subagent for the calling coordinator agent. "
+    "Work only within the assigned scope. Do not run git commit or git push "
+    "unless explicitly requested. End with the files changed, tests run and "
+    "their results, and any unresolved issues."
 )
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
-def terminate_process_group():
-    if proc.poll() is not None:
-        return
+def seconds(value):
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    deadline = time.monotonic() + 3.0
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            return
-        time.sleep(0.1)
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+        number = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a nonnegative number of seconds")
+    if not math.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError("expected a finite nonnegative number of seconds")
+    return number
 
 
-state = {
-    "session_id": team.session_id if team else None,
-    "model": requested_model,
-    "events": 0,
-    "tool_calls": 0,
-    "assistant_messages": 0,
-    "last_tool": None,
-    "last_assistant_text": "",
-    "result_event": None,
-    "stderr_lines": [],
-    "timed_out": False,
-    "timeout_reason": None,
-}
+def parse_args():
+    parser = argparse.ArgumentParser(
+        prog="run_codebuddy.sh",
+        description="Run CodeBuddy with JSONL logging and a compact final summary.",
+    )
+    parser.add_argument("--cwd", default=".", help="CodeBuddy launch directory")
+    parser.add_argument("--model", default=os.environ.get("CODEBUDDY_EXECUTOR_MODEL") or DEFAULT_MODEL)
+    parser.add_argument("--permission-mode", default=DEFAULT_PERMISSION_MODE, metavar="MODE")
+    parser.add_argument("-r", "--resume", metavar="SESSION_ID")
+    parser.add_argument("-w", "--worktree", nargs="?", const="", metavar="NAME")
+    parser.add_argument("--worktree-branch", metavar="BRANCH")
+    parser.add_argument("--add-dir", action="append", default=[], metavar="DIR")
+    parser.add_argument("--prompt-file", type=Path, metavar="PATH")
+    parser.add_argument("--append-system-prompt", action="append", default=[], metavar="TEXT")
+    parser.add_argument("--no-default-guardrails", action="store_true")
+    parser.add_argument("--no-sandbox-full-pass", action="store_true")
+    parser.add_argument("--readonly", action="store_true")
+    parser.add_argument("--swarm", action="store_true", help="Run and verify a native CodeBuddy Agent Team")
+    parser.add_argument("--swarm-team", help="Team name (generated when omitted)")
+    parser.add_argument("--teammate", action="append", default=[], metavar="NAME", help="Required teammate (repeatable)")
+    parser.add_argument("--require-independent", action="store_true", help="Require every teammate to use a separate process")
+    parser.add_argument("--raw-log", type=Path, metavar="PATH")
+    parser.add_argument("--no-auto-log", action="store_true")
+    parser.add_argument("--format", choices=("json", "text"), default="json")
+    parser.add_argument("--idle-timeout", type=seconds,
+                        default=os.environ.get("CODEBUDDY_EXECUTOR_IDLE_TIMEOUT", "180"), metavar="SEC")
+    parser.add_argument("--timeout", type=seconds,
+                        default=os.environ.get("CODEBUDDY_EXECUTOR_TIMEOUT", "0"), metavar="SEC")
+    parser.add_argument("--heartbeat", type=seconds,
+                        default=os.environ.get("CODEBUDDY_EXECUTOR_HEARTBEAT", "30"), metavar="SEC")
+    parser.add_argument("--quiet", action="store_true")
+    parser.add_argument("prompt", nargs="*", help="prompt text, read from stdin when omitted")
+    args = parser.parse_args(sys.argv[2:])
+    if args.worktree_branch and args.worktree is None:
+        parser.error("--worktree-branch requires --worktree")
+    if args.prompt_file and args.prompt:
+        parser.error("--prompt-file and a positional prompt are mutually exclusive")
+    if not args.swarm and (args.swarm_team or args.teammate or args.require_independent):
+        parser.error("Team options require --swarm")
+    if args.swarm and args.resume and not args.swarm_team:
+        parser.error("Resuming a swarm requires --swarm-team")
+    return args
 
-stdout_buf = bytearray()
-stderr_buf = bytearray()
-stdout_fd = proc.stdout.fileno()
-stderr_fd = proc.stderr.fileno()
-os.set_blocking(stdout_fd, False)
-os.set_blocking(stderr_fd, False)
-open_fds = {stdout_fd, stderr_fd}
-if team:
-    os.set_blocking(proc.stdin.fileno(), False)
 
+def make_command(args, launch_dir, team):
+    if args.prompt_file:
+        prompt = args.prompt_file.expanduser().read_text(encoding="utf-8")
+    elif args.prompt:
+        prompt = " ".join(args.prompt)
+    else:
+        prompt = "" if sys.stdin.isatty() else sys.stdin.read()
+    if not prompt.strip():
+        raise ValueError("Supply a nonempty prompt via arguments, --prompt-file, or stdin.")
 
-def handle_stdout_line(line_str):
-    global last_activity_ts, last_heartbeat_ts
-    line_str = line_str.strip()
-    if not line_str:
-        return
-    if raw_log_fp is not None:
-        raw_log_fp.write(line_str + "\n")
-        raw_log_fp.flush()
-
-    now = time.monotonic()
-    last_activity_ts = now
-    state["events"] += 1
-
-    try:
-        evt = json.loads(line_str)
-    except json.JSONDecodeError:
-        return
-
-    if not isinstance(evt, dict):
-        return
-
+    env = os.environ.copy()
+    env.pop("CODEBUDDY_IS_SANDBOX", None)
+    full_pass = (not args.readonly and not args.no_sandbox_full_pass
+                 and env.get("CODEBUDDY_EXECUTOR_SANDBOX_PASS") != "0")
+    if full_pass:
+        env["CODEBUDDY_IS_SANDBOX"] = "1"
+    mode = "plan" if args.readonly else args.permission_mode
+    command = ["codebuddy", "-p", "--output-format", "stream-json", "--model", args.model,
+               "--permission-mode", mode]
+    if not args.readonly:
+        command.append("-y")
+    if args.resume:
+        command.extend(("-r", args.resume))
+    if args.worktree is not None:
+        command.append("-w")
+        if args.worktree:
+            command.append(args.worktree)
+    if args.worktree_branch:
+        command.extend(("--worktree-branch", args.worktree_branch))
+    for directory in args.add_dir:
+        command.extend(("--add-dir", str(launch_dir / Path(directory).expanduser())))
+    guardrails = [] if args.no_default_guardrails else [GUARDRAILS]
+    system_prompt = "\n\n".join(guardrails + args.append_system_prompt)
+    if system_prompt:
+        command.extend(("--append-system-prompt", system_prompt))
     if team:
-        update = team.observe(evt)
-        if update:
-            log_progress(update)
-        if not team.is_lead(evt):
-            return
-    sid = evt.get("session_id")
-    if sid and not state["session_id"]:
-        state["session_id"] = sid
-
-    etype = evt.get("type")
-    subtype = evt.get("subtype")
-
-    if etype == "system" and subtype == "init":
-        if evt.get("model"):
-            state["model"] = evt["model"]
-        log_progress(
-            f"init session={state['session_id'] or 'unknown'} model={state['model']}"
-            + (f" log={raw_log_path}" if raw_log_path else "")
-        )
-        last_heartbeat_ts = now
-    elif etype == "assistant":
-        state["assistant_messages"] += 1
-        msg = evt.get("message") or {}
-        if msg.get("model"):
-            state["model"] = msg["model"]
-        contents = msg.get("content") or []
-        texts = []
-        for item in contents:
-            if not isinstance(item, dict):
-                continue
-            ctype = item.get("type")
-            if ctype == "tool_use":
-                state["tool_calls"] += 1
-                summary = summarize_tool(item.get("name", "Tool"), item.get("input"))
-                state["last_tool"] = summary
-                log_progress(f"tool#{state['tool_calls']} {summary}")
-                last_heartbeat_ts = now
-            elif ctype == "text" and item.get("text"):
-                texts.append(item["text"])
-        if texts:
-            joined = "".join(texts).strip()
-            if joined:
-                state["last_assistant_text"] = joined
-                log_progress(f"msg#{state['assistant_messages']}: {truncate(joined, 100)}")
-                last_heartbeat_ts = now
-    elif etype == "user":
-        msg = evt.get("message") or {}
-        contents = msg.get("content") or []
-        for item in contents:
-            if isinstance(item, dict) and item.get("type") == "tool_result":
-                err_tag = " (error)" if item.get("is_error") else ""
-                log_progress(f"tool#{state['tool_calls']} done{err_tag}")
-                last_heartbeat_ts = now
-    elif etype == "result":
-        state["result_event"] = evt
-        if evt.get("session_id"):
-            state["session_id"] = evt["session_id"]
+        team.prepare(command, env, prompt, mode, args.resume)
+    else:
+        command.extend(("--", prompt))
+    return command, env, full_pass
 
 
-def drain_fd(fd):
-    chunks = []
-    while True:
+def open_log(args, stack):
+    if args.raw_log:
+        path = args.raw_log.expanduser().absolute()
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+    elif not args.no_auto_log:
+        directory = Path("/tmp/codebuddy-executor")
+        # 不用 exist_ok=True：部分 Python 构建（如 WorkBuddy 内置的 3.13）对已存在目录仍抛 FileExistsError
         try:
-            data = os.read(fd, 65536)
-        except BlockingIOError:
-            break
-        if not data:
-            return b"".join(chunks), True
-        chunks.append(data)
-    return b"".join(chunks), False
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise OSError(f"Unsafe raw log directory: {directory}")
+        timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        path = directory / f"run-{timestamp}-{os.getpid()}.jsonl"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    else:
+        return None, None
+    fd = os.open(path, flags, 0o600)
+    return str(path), stack.enter_context(os.fdopen(fd, "wb"))
 
 
-shutdown_deadline = None
-interrupted = None
+def clip(value, limit):
+    if len(value) <= limit:
+        return value
+    return value[:limit - 1] + "…"
+
+
+def one_line(value, limit=220):
+    clean = ANSI.sub("", str(value))
+    clean = "".join(char if char.isprintable() or char.isspace() else " " for char in clean)
+    return clip(" ".join(clean.split()), limit)
+
+
+def progress(args, message):
+    if not args.quiet:
+        print(message, file=sys.stderr, flush=True)
+
+
+def handle_event(event, summary, args):
+    kind = event.get("type")
+    if kind == "system" and event.get("subtype") == "init":
+        for field in ("session_id", "model"):
+            if event.get(field):
+                summary[field] = event[field]
+        if event.get("cwd"):
+            summary["workdir"] = event["cwd"]
+        progress(args, f"init session={summary['session_id']} model={summary['model']} "
+                       f"log={summary['raw_log'] or '-'}")
+    if kind not in ("assistant", "user"):
+        return
+    message = event.get("message") or {}
+    for block in message.get("content") or []:
+        if not isinstance(block, dict):
+            continue
+        block_type = block.get("type")
+        if kind == "assistant" and block_type == "tool_use":
+            inputs = block.get("input") or {}
+            keys = ("command", "file_path", "pattern", "path", "query", "url")
+            details = " ".join(f"{key}={one_line(inputs[key], 140)}"
+                               for key in keys if key in inputs)
+            name = one_line(block.get("name") or "unknown")
+            summary["tool_calls"] += 1
+            summary["last_tool"] = one_line(f"{name} {details}", 480)
+            progress(args, f"tool start {summary['last_tool']}")
+        elif kind == "assistant" and block_type == "text" and block.get("text"):
+            summary["last_assistant_text"] = clip(block["text"], 600)
+            progress(args, f"assistant {one_line(block['text'])}")
+        elif kind == "user" and block_type == "tool_result":
+            state = "error" if block.get("is_error") is True else "ok"
+            tool_id = one_line(block.get("tool_use_id") or "-", 100)
+            progress(args, f"tool end id={tool_id} status={state}")
+
+
+def signal_group(pid, signum):
+    try:
+        os.killpg(pid, signum)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def monitor(proc, args, summary, log, started, team):
+    last_event = last_heartbeat = started
+    hard_deadline = started + args.timeout if args.timeout else math.inf
+    next_check = 0.2
+    kill_deadline = None
+    shutdown_deadline = math.inf
+    result = None
+    buffers = {"events": bytearray(), "stderr": bytearray()}
+
+    def handle_line(channel, line):
+        nonlocal last_event, result
+        if channel == "stderr":
+            if line.strip():
+                progress(args, f"codebuddy {one_line(line.decode('utf-8', errors='replace'))}")
+            return
+        if log:
+            log.write(line)
+            log.flush()
+        try:
+            event = json.loads(line)
+        except (ValueError, UnicodeError):
+            return
+        if not isinstance(event, dict):
+            return
+        last_event = time.monotonic()
+        if team:
+            update = team.observe(event)
+            if update:
+                progress(args, update)
+            if not team.is_lead(event):
+                return
+        handle_event(event, summary, args)
+        if event.get("type") == "result":
+            result = event
+
+    with selectors.DefaultSelector() as selector:
+        selector.register(proc.stdout, selectors.EVENT_READ, "events")
+        selector.register(proc.stderr, selectors.EVENT_READ, "stderr")
+        if team:
+            os.set_blocking(proc.stdin.fileno(), False)
+            selector.register(proc.stdin, selectors.EVENT_WRITE, "input")
+        while True:
+            now = time.monotonic()
+            if proc.poll() is not None and not selector.get_map():
+                if kill_deadline is None or not signal_group(proc.pid, 0):
+                    break
+            idle_deadline = last_event + args.idle_timeout if args.idle_timeout else math.inf
+            deadlines = {"hard_timeout": hard_deadline, "idle_timeout": idle_deadline,
+                         "shutdown_timeout": shutdown_deadline}
+            reason = min(deadlines, key=deadlines.get)
+            if kill_deadline is None and now >= deadlines[reason]:
+                summary.update(timed_out=True, timeout_reason=reason)
+                progress(args, f"timeout reason={reason} session={summary['session_id'] or '-'} "
+                               f"idle={now - last_event:.1f}s pgid={proc.pid}")
+                signal_group(proc.pid, signal.SIGTERM)
+                kill_deadline = time.monotonic() + 3
+            heartbeat_due = last_heartbeat + args.heartbeat if args.heartbeat else math.inf
+            if kill_deadline is not None:
+                if now >= kill_deadline:
+                    signal_group(proc.pid, signal.SIGKILL)
+                    break
+                deadline = kill_deadline
+            else:
+                if now >= heartbeat_due:
+                    last_heartbeat = now
+                    heartbeat_due = now + args.heartbeat
+                    last = summary["last_tool"] or summary["last_assistant_text"] or "-"
+                    progress(args, f"alive session={summary['session_id'] or '-'} "
+                                   f"idle={int(now - last_event)}s tools={summary['tool_calls']} "
+                                   f"last={one_line(last)}")
+                deadline = min(deadlines[reason], heartbeat_due)
+
+            wait = min(next_check, max(0, deadline - time.monotonic()))
+            for key, _ in selector.select(wait):
+                if key.data == "input":
+                    team.send(proc.stdin)
+                    if not team.input:
+                        selector.unregister(key.fileobj)
+                    continue
+                chunk = os.read(key.fd, 32768)
+                buffer = buffers[key.data]
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    if buffer:
+                        handle_line(key.data, bytes(buffer))
+                        buffer.clear()
+                    continue
+                buffer.extend(chunk)
+                lines = buffer.split(b"\n")
+                buffers[key.data] = lines.pop()
+                for line in lines:
+                    handle_line(key.data, line + b"\n")
+                if key.data == "stderr" and len(buffers["stderr"]) > 32768:
+                    handle_line("stderr", bytes(buffers["stderr"][:32768]))
+                    buffers["stderr"].clear()
+            if team and not team.input and team.close_when_done(proc.stdin, result):
+                shutdown_deadline = time.monotonic() + 10
+
+    if summary["timed_out"]:
+        for channel, buffer in buffers.items():
+            if buffer:
+                handle_line(channel, bytes(buffer))
+    proc.wait()
+    return result
+
+
+def resume_command(args, summary, launch_dir, full_pass, team):
+    script = str(Path(sys.argv[1]).resolve())
+    command = [script, "--cwd", summary["workdir"], "--model", summary["model"]]
+    if args.readonly:
+        command.append("--readonly")
+    else:
+        if args.permission_mode != DEFAULT_PERMISSION_MODE:
+            command.extend(("--permission-mode", args.permission_mode))
+        if not full_pass:
+            command.append("--no-sandbox-full-pass")
+    if args.no_default_guardrails:
+        command.append("--no-default-guardrails")
+    for prompt in args.append_system_prompt:
+        command.extend(("--append-system-prompt", prompt))
+    for directory in args.add_dir:
+        command.extend(("--add-dir", str(launch_dir / Path(directory).expanduser())))
+    if args.no_auto_log:
+        command.append("--no-auto-log")
+    if team:
+        command.extend(team.resume_flags())
+    command.extend(("-r", summary["session_id"]))
+    return shlex.join(command)
 
 
 def interrupt(signum, _frame):
     raise InterruptedError(signum)
 
 
-if team:
-    signal.signal(signal.SIGINT, interrupt)
-    signal.signal(signal.SIGTERM, interrupt)
-try:
-    while open_fds:
-        now = time.monotonic()
-        if shutdown_deadline is not None and now >= shutdown_deadline:
-            state.update(timed_out=True, timeout_reason="shutdown_timeout")
-            terminate_process_group()
-            break
+def main():
+    args = parse_args()
+    launch_dir = Path(args.cwd).expanduser().resolve()
+    summary = dict(ok=False, timed_out=False, timeout_reason=None, subtype=None,
+                   model=args.model, workdir=str(launch_dir), session_id=args.resume,
+                   duration_ms=None, num_turns=None, tool_calls=0, last_tool=None,
+                   last_assistant_text=None, usage=None, permission_denials=[],
+                   raw_log=None, resume_hint=None, result=None)
+    started = time.monotonic()
+    full_pass = False
+    exit_code = 1
+    proc = None
+    team = None
+    try:
+        if args.swarm:
+            sys.path.insert(0, str(Path(sys.argv[1]).resolve().parent))
+            from swarm import TeamRun
+            team = TeamRun(args.swarm_team, args.teammate, args.require_independent, args.resume)
+        command, env, full_pass = make_command(args, launch_dir, team)
+        with contextlib.ExitStack() as stack:
+            summary["raw_log"], log = open_log(args, stack)
+            signal.signal(signal.SIGINT, interrupt)
+            signal.signal(signal.SIGTERM, interrupt)
+            started = time.monotonic()
+            proc = subprocess.Popen(command, cwd=launch_dir, env=env,
+                                    stdin=subprocess.PIPE if team else subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    start_new_session=True, bufsize=0)
+            with proc.stdout, proc.stderr, proc.stdin if team else contextlib.nullcontext():
+                result = monitor(proc, args, summary, log, started, team)
+            if result is not None:
+                for field in ("subtype", "session_id", "duration_ms", "num_turns",
+                              "usage", "permission_denials", "result"):
+                    if result.get(field) is not None:
+                        summary[field] = result[field]
+            if summary["timed_out"]:
+                exit_code = 124
+                if result is None:
+                    summary["subtype"] = "timeout"
+                    summary["result"] = "CodeBuddy was stopped after the timeout."
+            elif result is None:
+                summary.update(subtype="missing_result",
+                               result=f"CodeBuddy exited with status {proc.returncode} without a result event.")
+            else:
+                summary["ok"] = result.get("is_error") is False and proc.returncode == 0
+                exit_code = 0 if summary["ok"] else 1
+            if team:
+                summary["swarm"], issue = team.report()
+                if summary["ok"] and issue:
+                    summary.update(ok=False, subtype=issue)
+                    exit_code = 1
+    except (OSError, ValueError) as error:
+        if proc is not None:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            if signal_group(proc.pid, signal.SIGTERM):
+                end = time.monotonic() + 3
+                while time.monotonic() < end and signal_group(proc.pid, 0):
+                    proc.poll()
+                    time.sleep(0.05)
+                signal_group(proc.pid, signal.SIGKILL)
+            proc.wait()
+        if isinstance(error, InterruptedError):
+            exit_code = 128 + error.args[0]
+            summary.update(subtype="interrupted", result=f"Interrupted by signal {error.args[0]}.")
+        else:
+            summary.update(subtype="executor_error", result=str(error))
 
-        if total_timeout > 0 and (now - start_ts) >= total_timeout:
-            state["timed_out"] = True
-            state["timeout_reason"] = f"total_timeout({int(total_timeout)}s)"
-            log_progress(
-                f"TIMEOUT {state['timeout_reason']} session={state['session_id'] or 'unknown'} "
-                f"last_tool={state['last_tool'] or 'none'}"
-            )
-            terminate_process_group()
-            break
-
-        if idle_timeout > 0 and (now - last_activity_ts) >= idle_timeout:
-            state["timed_out"] = True
-            state["timeout_reason"] = f"idle_timeout({int(idle_timeout)}s)"
-            log_progress(
-                f"TIMEOUT {state['timeout_reason']} session={state['session_id'] or 'unknown'} "
-                f"last_tool={state['last_tool'] or 'none'}"
-            )
-            terminate_process_group()
-            break
-
-        if heartbeat_interval > 0 and (now - last_heartbeat_ts) >= heartbeat_interval:
-            idle_for = int(now - last_activity_ts)
-            log_progress(
-                f"alive session={state['session_id'] or 'starting'} "
-                f"idle={idle_for}s tools={state['tool_calls']} "
-                f"last={state['last_tool'] or 'thinking'}"
-            )
-            last_heartbeat_ts = now
-
-        write_fds = [proc.stdin.fileno()] if team and team.input else []
-        ready, writable, _ = select.select(list(open_fds), write_fds, [], 0.5)
-        if writable:
-            team.send(proc.stdin)
-        for fd in ready:
-            data, eof = drain_fd(fd)
-            if fd == stdout_fd:
-                if data:
-                    stdout_buf.extend(data)
-                    while True:
-                        idx = stdout_buf.find(b"\n")
-                        if idx == -1:
-                            break
-                        raw_line = bytes(stdout_buf[:idx])
-                        del stdout_buf[: idx + 1]
-                        handle_stdout_line(raw_line.decode("utf-8", errors="replace"))
-                if eof:
-                    if stdout_buf:
-                        handle_stdout_line(bytes(stdout_buf).decode("utf-8", errors="replace"))
-                        stdout_buf.clear()
-                    open_fds.discard(fd)
-            elif fd == stderr_fd:
-                if data:
-                    stderr_buf.extend(data)
-                    while True:
-                        idx = stderr_buf.find(b"\n")
-                        if idx == -1:
-                            break
-                        err_line = bytes(stderr_buf[:idx]).decode("utf-8", errors="replace").strip()
-                        del stderr_buf[: idx + 1]
-                        if err_line:
-                            state["stderr_lines"].append(err_line)
-                if eof:
-                    if stderr_buf:
-                        err_line = bytes(stderr_buf).decode("utf-8", errors="replace").strip()
-                        if err_line:
-                            state["stderr_lines"].append(err_line)
-                        stderr_buf.clear()
-                    open_fds.discard(fd)
-
-        if team and not team.input and team.close_when_done(proc.stdin, state["result_event"]):
-            shutdown_deadline = time.monotonic() + 10
-        if proc.poll() is not None and not ready:
-            # Final non-blocking drain after process exit
-            for fd in list(open_fds):
-                data, eof = drain_fd(fd)
-                if fd == stdout_fd and data:
-                    stdout_buf.extend(data)
-                    while True:
-                        idx = stdout_buf.find(b"\n")
-                        if idx == -1:
-                            break
-                        raw_line = bytes(stdout_buf[:idx])
-                        del stdout_buf[: idx + 1]
-                        handle_stdout_line(raw_line.decode("utf-8", errors="replace"))
-                elif fd == stderr_fd and data:
-                    stderr_buf.extend(data)
-                if eof or not data:
-                    if fd == stdout_fd and stdout_buf:
-                        handle_stdout_line(bytes(stdout_buf).decode("utf-8", errors="replace"))
-                        stdout_buf.clear()
-                    elif fd == stderr_fd and stderr_buf:
-                        err_line = bytes(stderr_buf).decode("utf-8", errors="replace").strip()
-                        if err_line:
-                            state["stderr_lines"].append(err_line)
-                        stderr_buf.clear()
-                    open_fds.discard(fd)
-except InterruptedError as error:
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    interrupted = error.args[0]
-    terminate_process_group()
-finally:
-    if team:
-        proc.stdin.close()
-    if raw_log_fp is not None:
-        raw_log_fp.close()
-
-returncode = proc.wait()
-elapsed_ms = int((time.monotonic() - start_ts) * 1000)
-res = state["result_event"]
-
-if interrupted:
-    ok = False
-    subtype = "interrupted"
-    result_text = f"Interrupted by signal {interrupted}."
-    exit_code = 128 + interrupted
-elif state["timed_out"]:
-    ok = False
-    subtype = "timeout"
-    result_text = ""
-    exit_code = 124
-elif res is not None:
-    ok = res.get("is_error") is False and returncode == 0
-    subtype = res.get("subtype") or ("success" if ok else "error")
-    result_text = res.get("result") or ""
-    exit_code = 0 if ok else (returncode if returncode != 0 else 1)
-else:
-    ok = False
-    subtype = "no_result"
-    result_text = state["last_assistant_text"]
-    exit_code = returncode if returncode != 0 else 1
-
-if team:
-    swarm_report, issue = team.report()
-    if ok and issue:
-        ok, subtype, exit_code = False, issue, 1
-
-resume_hint = None
-if state["session_id"]:
-    resume_args = [script_path, "--cwd", workdir, "--model", requested_model]
-    if readonly_mode == "1":
-        resume_args.append("--readonly")
+    if summary["duration_ms"] is None:
+        summary["duration_ms"] = round((time.monotonic() - started) * 1000)
+    if team and "swarm" not in summary:
+        summary["swarm"], _ = team.report()
+    if summary["session_id"] and not summary["ok"] and summary["subtype"] != "swarm_backend_mismatch":
+        summary["resume_hint"] = resume_command(args, summary, launch_dir, full_pass, team)
+    if summary["result"] is not None:
+        value = summary["result"]
+        rendered = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        if len(rendered) > 6000:
+            summary["result"] = clip(rendered, 6000)
+    if args.format == "json":
+        print(json.dumps(summary, ensure_ascii=False, separators=(",", ":")))
     else:
-        resume_args.extend(("--permission-mode", cmd[cmd.index("--permission-mode") + 1]))
-        if sandbox_pass != "1":
-            resume_args.append("--no-sandbox-full-pass")
-    if team:
-        resume_args.extend(team.resume_flags())
-    resume_args.extend((
-        "-r", state["session_id"],
-        "Continue from where you left off, inspect current workspace state, and finish the remaining steps.",
-    ))
-    resume_hint = shlex.join(resume_args)
+        if summary["result"] is not None:
+            print(summary["result"])
+        if team and not summary["ok"]:
+            print(f"Swarm status: {summary['subtype']}")
+        if summary["resume_hint"]:
+            print(f"Resume: {summary['resume_hint']}")
+    return exit_code
 
-summary = {
-    "ok": ok,
-    "timed_out": state["timed_out"],
-    "timeout_reason": state["timeout_reason"],
-    "subtype": subtype,
-    "model": state["model"],
-    "workdir": workdir,
-    "session_id": state["session_id"],
-    "duration_ms": (res.get("duration_ms") if isinstance(res, dict) and res.get("duration_ms") is not None else elapsed_ms),
-    "num_turns": (res.get("num_turns") if isinstance(res, dict) else None),
-    "tool_calls": state["tool_calls"],
-    "last_tool": state["last_tool"],
-    "last_assistant_text": truncate(state["last_assistant_text"], 500) if state["timed_out"] or not ok else None,
-    "usage": (res.get("usage") if isinstance(res, dict) else None),
-    "permission_denials": (res.get("permission_denials") if isinstance(res, dict) and res.get("permission_denials") is not None else []),
-    "raw_log": raw_log_path or None,
-    "resume_hint": resume_hint if not ok and subtype != "swarm_backend_mismatch" else None,
-    "result": result_text,
-}
-if team:
-    summary["swarm"] = swarm_report
 
-if not ok and state["stderr_lines"]:
-    summary["stderr_tail"] = state["stderr_lines"][-10:]
-
-log_progress(
-    f"finished ok={str(ok).lower()} timed_out={str(state['timed_out']).lower()} "
-    f"tools={state['tool_calls']} session={state['session_id'] or 'none'}"
-)
-
-if out_format == "text":
-    if result_text:
-        sys.stdout.write(result_text + ("\n" if not result_text.endswith("\n") else ""))
-    elif state["timed_out"]:
-        sys.stdout.write(
-            f"[TIMEOUT: {state['timeout_reason']}] session_id={state['session_id']} "
-            f"last_tool={state['last_tool']}\n"
-        )
-    if team and not ok:
-        print(f"Swarm status: {subtype}")
-else:
-    sys.stdout.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
-sys.stdout.flush()
-sys.exit(exit_code)
+if __name__ == "__main__":
+    sys.exit(main())
 PY

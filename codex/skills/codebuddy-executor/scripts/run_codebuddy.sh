@@ -18,9 +18,10 @@ import sys
 import time
 
 
-DEFAULT_MODEL = "deepseek-v4.1-flash"
+DEFAULT_MODEL = "hy4flash"
+DEFAULT_PERMISSION_MODE = os.environ.get("CODEBUDDY_EXECUTOR_PERMISSION_MODE") or "bypassPermissions"
 GUARDRAILS = (
-    "You are the execution subagent for the calling Codex agent. "
+    "You are the execution subagent for the calling coordinator agent. "
     "Work only within the assigned scope. Do not run git commit or git push "
     "unless explicitly requested. End with the files changed, tests run and "
     "their results, and any unresolved issues."
@@ -45,6 +46,7 @@ def parse_args():
     )
     parser.add_argument("--cwd", default=".", help="CodeBuddy launch directory")
     parser.add_argument("--model", default=os.environ.get("CODEBUDDY_EXECUTOR_MODEL") or DEFAULT_MODEL)
+    parser.add_argument("--permission-mode", default=DEFAULT_PERMISSION_MODE, metavar="MODE")
     parser.add_argument("-r", "--resume", metavar="SESSION_ID")
     parser.add_argument("-w", "--worktree", nargs="?", const="", metavar="NAME")
     parser.add_argument("--worktree-branch", metavar="BRANCH")
@@ -61,8 +63,10 @@ def parse_args():
     parser.add_argument("--raw-log", type=Path, metavar="PATH")
     parser.add_argument("--no-auto-log", action="store_true")
     parser.add_argument("--format", choices=("json", "text"), default="json")
-    parser.add_argument("--idle-timeout", type=seconds, default=180, metavar="SEC")
-    parser.add_argument("--timeout", type=seconds, default=0, metavar="SEC")
+    parser.add_argument("--idle-timeout", type=seconds,
+                        default=os.environ.get("CODEBUDDY_EXECUTOR_IDLE_TIMEOUT", "180"), metavar="SEC")
+    parser.add_argument("--timeout", type=seconds,
+                        default=os.environ.get("CODEBUDDY_EXECUTOR_TIMEOUT", "0"), metavar="SEC")
     parser.add_argument("--heartbeat", type=seconds,
                         default=os.environ.get("CODEBUDDY_EXECUTOR_HEARTBEAT", "30"), metavar="SEC")
     parser.add_argument("--quiet", action="store_true")
@@ -95,8 +99,9 @@ def make_command(args, launch_dir, team):
                  and env.get("CODEBUDDY_EXECUTOR_SANDBOX_PASS") != "0")
     if full_pass:
         env["CODEBUDDY_IS_SANDBOX"] = "1"
+    mode = "plan" if args.readonly else args.permission_mode
     command = ["codebuddy", "-p", "--output-format", "stream-json", "--model", args.model,
-               "--permission-mode", "plan" if args.readonly else "bypassPermissions"]
+               "--permission-mode", mode]
     if not args.readonly:
         command.append("-y")
     if args.resume:
@@ -114,7 +119,7 @@ def make_command(args, launch_dir, team):
     if system_prompt:
         command.extend(("--append-system-prompt", system_prompt))
     if team:
-        team.prepare(command, env, prompt, "plan" if args.readonly else "bypassPermissions", args.resume)
+        team.prepare(command, env, prompt, mode, args.resume)
     else:
         command.extend(("--", prompt))
     return command, env, full_pass
@@ -126,7 +131,11 @@ def open_log(args, stack):
         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
     elif not args.no_auto_log:
         directory = Path("/tmp/codebuddy-executor")
-        directory.mkdir(mode=0o700, exist_ok=True)
+        # 不用 exist_ok=True：部分 Python 构建（如 WorkBuddy 内置的 3.13）对已存在目录仍抛 FileExistsError
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
         info = directory.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
             raise OSError(f"Unsafe raw log directory: {directory}")
@@ -310,8 +319,11 @@ def resume_command(args, summary, launch_dir, full_pass, team):
     command = [script, "--cwd", summary["workdir"], "--model", summary["model"]]
     if args.readonly:
         command.append("--readonly")
-    elif not full_pass:
-        command.append("--no-sandbox-full-pass")
+    else:
+        if args.permission_mode != DEFAULT_PERMISSION_MODE:
+            command.extend(("--permission-mode", args.permission_mode))
+        if not full_pass:
+            command.append("--no-sandbox-full-pass")
     if args.no_default_guardrails:
         command.append("--no-default-guardrails")
     for prompt in args.append_system_prompt:

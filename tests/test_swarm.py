@@ -10,8 +10,11 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[1]
 WRAPPERS = [
-    REPO / host / "skills/codebuddy-executor/scripts/run_codebuddy.sh"
-    for host in ("codex", "antigravity")
+    REPO / "core/codebuddy-executor/scripts/run_codebuddy.sh",
+    *[
+        REPO / host / "skills/codebuddy-executor/scripts/run_codebuddy.sh"
+        for host in ("codex", "antigravity", "workbuddy")
+    ],
 ]
 
 FAKE = r"""

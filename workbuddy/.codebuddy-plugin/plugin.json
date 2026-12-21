@@ -1,0 +1,34 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "codebuddy-executor",
+  "version": "1.0.0",
+  "description": "调用本机 CodeBuddy 执行 WorkBuddy 委派任务，支持原生蜂群、流式进度、Git 工作树和会话恢复。",
+  "author": {
+    "name": "llllllhui"
+  },
+  "homepage": "https://github.com/llllllhui/codebuddy-executor-plugins",
+  "repository": "https://github.com/llllllhui/codebuddy-executor-plugins",
+  "license": "MIT",
+  "keywords": [
+    "codebuddy",
+    "executor",
+    "delegation",
+    "swarm",
+    "worktree"
+  ],
+  "extensions": {
+    "ai.workbuddy": {
+      "schemaVersion": "1.0.0",
+      "display": {
+        "displayName": {
+          "zh": "CodeBuddy 执行器",
+          "en": "CodeBuddy Executor"
+        },
+        "description": {
+          "zh": "把边界清晰的编码、调试、测试和分析子任务委派给本机 CodeBuddy CLI 执行，支持原生蜂群、流式进度、独立工作树和超时续跑。",
+          "en": "Delegate well-scoped coding, debugging, testing and analysis subtasks to the local CodeBuddy CLI, with native swarms, streaming progress, isolated worktrees and session resume."
+        }
+      }
+    }
+  }
+}

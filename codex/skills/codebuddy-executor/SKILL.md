@@ -1,17 +1,19 @@
 ---
 name: codebuddy-executor
-description: 用户要求让本机 CodeBuddy CLI 执行、检查或恢复委派任务时使用。支持原生蜂群多子代理、流式进度、独立 Git 工作树、只读计划和超时续跑。
+description: 用户要求让本机 CodeBuddy CLI 执行、检查或恢复委派任务时使用，例如“交给 CodeBuddy 做”“让 CodeBuddy 开蜂群/团队”“在独立工作树里让 CodeBuddy 修测试”“继续上次 CodeBuddy 的任务”。支持原生蜂群多子代理、流式进度、独立 Git 工作树、只读计划和超时续跑。
 ---
 
 # CodeBuddy Executor
 
-主 Agent 负责规划、拆分和注入任务上下文。CodeBuddy 负责按任务单执行。涉及代码修改时，主 Agent 必须在实际工作目录独立检查 `git status --short`、`git diff`（包括 staged diff 和新增文件），并运行或复核对应测试，完成验收后再汇报。禁止跳过 diff 或测试验收。禁止裸跑 `codebuddy --output-format json`。通过本 Skill 同目录的 `scripts/run_codebuddy.sh` 调用，优先只读取一行摘要，必要时按事件类型检索 `raw_log`。
+本 Skill 只包含说明与脚本，依赖本机已登录的 `codebuddy` CLI、Bash 和 Python 3.8+（`python3` 在 `PATH` 中），无需连接器授权。
 
-启动前确认 `PATH` 中有已登录的 `codebuddy` 及 Python 3.8+。默认模型为 `deepseek-v4.1-flash`。默认执行同时设置 `--permission-mode bypassPermissions -y` 和子进程环境 `CODEBUDDY_IS_SANDBOX=1`。环境变量开启的是 CodeBuddy 的权限放行，执行范围由任务单限定。主 Agent 仅在用户授权的范围内委派。
+主 Agent 负责规划、拆分和注入任务上下文。CodeBuddy 负责按任务单执行。涉及代码修改时，主 Agent 必须在实际工作目录独立检查 `git status --short`、`git diff`（包括 staged diff 和新增文件），并运行或复核对应测试，完成验收后再汇报。禁止跳过 diff 或测试验收。禁止裸跑 `codebuddy --output-format json`。通过 PATH 中的 `cbe` 或本 SKILL.md 同目录的 `scripts/run_codebuddy.sh` 调用（两者是同一实现），优先只读取一行摘要，必要时按事件类型检索 `raw_log`。
+
+默认模型为 `hy4flash`。默认执行同时设置 `--permission-mode bypassPermissions -y` 和子进程环境 `CODEBUDDY_IS_SANDBOX=1`。环境变量开启的是 CodeBuddy 的权限放行，执行范围由任务单限定。主 Agent 仅在用户授权的范围内委派。若本机没有已登录的 `codebuddy`，停止委派并告知用户需要先安装并登录 CodeBuddy CLI。
 
 ## 标准任务单
 
-把 `executor` 设为本次 Codex 加载的 `SKILL.md` 同目录下 `scripts/run_codebuddy.sh` 的绝对路径。把 `repo` 设为目标目录的绝对路径。用支持长时间等待的命令工具运行。
+把 `executor` 设为本次加载的 `SKILL.md` 同目录下 `scripts/run_codebuddy.sh` 的绝对路径；如果 `cbe` 已在 `PATH` 中，下文所有 `"$executor"` 都可以直接替换为 `cbe`。把 `repo` 设为目标目录的绝对路径。用支持长时间等待的 Bash 工具运行。
 
 ```bash
 "$executor" --cwd "$repo" <<'TASK'
@@ -26,6 +28,17 @@ description: 用户要求让本机 CodeBuddy CLI 执行、检查或恢复委派�
 - 列出可运行的具体测试命令和预期结果。
 - 结尾汇报改动文件、实际测试结果和遗留问题。
 TASK
+```
+
+## 统一命令 cbe
+
+`cbe` 是 `scripts/run_codebuddy.sh` 的便捷入口（`install.sh` 会软链到 `~/.local/bin/cbe`），其余参数与脚本完全一致：
+
+```bash
+cbe --cwd "$repo" "修复 auth 模块的测试"
+cbe readonly --cwd "$repo" "梳理项目入口与测试覆盖"
+cbe resume "$session_id" --cwd "$repo" "从上次进度继续"
+cbe swarm --cwd "$repo" --teammate methods --prompt-file task.md --timeout 900
 ```
 
 ## 并行工作树

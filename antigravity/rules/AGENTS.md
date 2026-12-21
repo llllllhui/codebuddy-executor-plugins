@@ -1,6 +1,6 @@
 # CodeBuddy Executor Policy
 
-When the `codebuddy-executor` plugin is enabled, you may delegate self-contained coding, refactoring, debugging, test-writing, or codebase-analysis subtasks to the local `codebuddy` CLI (default model: `deepseek-v4.1-flash`, full-access mode).
+When the `codebuddy-executor` plugin is enabled, you may delegate self-contained coding, refactoring, debugging, test-writing, or codebase-analysis subtasks to the local `codebuddy` CLI (default model: `hy4flash`, full-access mode).
 
 - **Delegate when**: The user asks to use CodeBuddy, or a subtask has clear file boundaries, concrete acceptance criteria, and can be executed independently.
 - **Keep in main agent**: High-level planning, architectural trade-offs, user clarifications, and final verification (`git diff` review and test confirmation).

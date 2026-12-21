@@ -1,100 +1,90 @@
 ---
 name: codebuddy-executor
-description: Delegate tasks to the local CodeBuddy CLI, run native multi-agent swarms, or resume a CodeBuddy session. Supports streaming progress, idle timeouts, and Git worktrees.
+description: 用户要求让本机 CodeBuddy CLI 执行、检查或恢复委派任务时使用，例如“交给 CodeBuddy 做”“让 CodeBuddy 开蜂群/团队”“在独立工作树里让 CodeBuddy 修测试”“继续上次 CodeBuddy 的任务”。支持原生蜂群多子代理、流式进度、独立 Git 工作树、只读计划和超时续跑。
 ---
 
 # CodeBuddy Executor
 
-Delegate well-scoped execution tasks to the local `codebuddy` CLI while keeping planning, context management, and final verification in the main agent.
+本 Skill 只包含说明与脚本，依赖本机已登录的 `codebuddy` CLI、Bash 和 Python 3.8+（`python3` 在 `PATH` 中），无需连接器授权。
 
-## Wrapper Script
+主 Agent 负责规划、拆分和注入任务上下文。CodeBuddy 负责按任务单执行。涉及代码修改时，主 Agent 必须在实际工作目录独立检查 `git status --short`、`git diff`（包括 staged diff 和新增文件），并运行或复核对应测试，完成验收后再汇报。禁止跳过 diff 或测试验收。禁止裸跑 `codebuddy --output-format json`。通过 PATH 中的 `cbe` 或本 SKILL.md 同目录的 `scripts/run_codebuddy.sh` 调用（两者是同一实现），优先只读取一行摘要，必要时按事件类型检索 `raw_log`。
 
-Always invoke CodeBuddy via the bundled wrapper script instead of running raw `codebuddy -p --output-format json` directly:
+默认模型为 `hy4flash`。默认执行同时设置 `--permission-mode bypassPermissions -y` 和子进程环境 `CODEBUDDY_IS_SANDBOX=1`。环境变量开启的是 CodeBuddy 的权限放行，执行范围由任务单限定。主 Agent 仅在用户授权的范围内委派。若本机没有已登录的 `codebuddy`，停止委派并告知用户需要先安装并登录 CodeBuddy CLI。
 
-```bash
-SCRIPT="$HOME/.gemini/config/plugins/codebuddy-executor/skills/codebuddy-executor/scripts/run_codebuddy.sh"
-```
+## 标准任务单
 
-### Default Configuration
-- **Model**: `deepseek-v4.1-flash`
-- **Permission mode**: `--permission-mode bypassPermissions -y` with `CODEBUDDY_IS_SANDBOX=1` enabled by default (unrestricted full-access execution without interactive prompts)
-- **Streaming & Logging**: Uses `--output-format stream-json`, streams raw JSONL events in real time to `/tmp/codebuddy-executor/run-*.jsonl` (or `--raw-log <path>`), and prints compact live progress + liveness heartbeats to `stderr`.
-- **Timeout strategy**:
-  - `--idle-timeout 180` (default): only aborts if **no new stream event** arrives for 180s (resets on every tool call/output so active long tasks are not killed prematurely).
-  - `--timeout 0` (default): no hard wall-clock kill unless explicitly requested; combine with Antigravity `run_command`'s `NotificationTimeoutSeconds` (soft reminder) for long tasks.
-  - `--heartbeat 30` (default): prints an `alive` status line on `stderr` every 30s while waiting on a long tool call or model turn.
-- **Output**: Compact JSON on `stdout` containing `ok`, `timed_out`, `timeout_reason`, `model`, `session_id`, `duration_ms`, `num_turns`, `tool_calls`, `last_tool`, `usage`, `permission_denials`, `raw_log`, `resume_hint`, and `result`.
-- **Built-in guardrails**: Automatically appends a subagent instruction reminding CodeBuddy to stay in scope, avoid `git commit`/`git push` unless asked, and report changed files + test results.
-
-## Usage Patterns
-
-### 1. Standard Subtask (via stdin heredoc — preferred for multi-line prompts)
+把 `executor` 设为本次加载的 `SKILL.md` 同目录下 `scripts/run_codebuddy.sh` 的绝对路径；如果 `cbe` 已在 `PATH` 中，下文所有 `"$executor"` 都可以直接替换为 `cbe`。把 `repo` 设为目标目录的绝对路径。用支持长时间等待的 Bash 工具运行。
 
 ```bash
-"$HOME/.gemini/config/plugins/codebuddy-executor/skills/codebuddy-executor/scripts/run_codebuddy.sh" \
-  --cwd "/path/to/repo" <<'EOF'
-Goal: <clear objective>
-Target files:
-- path/to/file_a.py
-- path/to/file_b.py
-Constraints:
-- Use the project .venv interpreter (.venv/bin/python)
-- Do not modify unrelated files or commit changes
-Verification:
-- Run: .venv/bin/pytest tests/test_foo.py -q
-EOF
+"$executor" --cwd "$repo" <<'TASK'
+目标
+- 描述要完成的修改和可验证的结果。
+
+上下文与范围
+- 列出相关文件、入口、项目既有约定和允许修改的目录。
+- 列出必须保持的行为。未经明确要求不要提交或推送。
+
+验收
+- 列出可运行的具体测试命令和预期结果。
+- 结尾汇报改动文件、实际测试结果和遗留问题。
+TASK
 ```
 
-### 2. Long-Running Tasks & Timeout Recovery (`-r <session_id>`)
+## 统一命令 cbe
 
-1. Launch via `run_command` with `NotificationTimeoutSeconds` (e.g., `180`) instead of a short hard `--timeout`.
-2. When notified that the background task is still running, check `manage_task(status)`: the live `stderr` heartbeat shows the exact `session_id`, tool calls (`tool#N ...`), and idle duration. If it is actively making progress, let it continue.
-3. If the wrapper exits with code `124` (`timed_out: true`), its JSON includes `session_id`, `last_tool`, `last_assistant_text`, `raw_log`, and `resume_hint`. Use `resume_hint` to retain the original permission settings. If you construct the command yourself, repeat the original permission flags and resume in the same working directory:
+`cbe` 是 `scripts/run_codebuddy.sh` 的便捷入口（`install.sh` 会软链到 `~/.local/bin/cbe`），其余参数与脚本完全一致：
 
 ```bash
-"$HOME/.gemini/config/plugins/codebuddy-executor/skills/codebuddy-executor/scripts/run_codebuddy.sh" \
-  --cwd "/path/to/repo" \
-  -r "<session_id>" \
-  "Previous run timed out. Inspect current workspace state, finish the remaining steps, and run the verification command."
+cbe --cwd "$repo" "修复 auth 模块的测试"
+cbe readonly --cwd "$repo" "梳理项目入口与测试覆盖"
+cbe resume "$session_id" --cwd "$repo" "从上次进度继续"
+cbe swarm --cwd "$repo" --teammate methods --prompt-file task.md --timeout 900
 ```
 
-- **Recovery policy**: If a task times out after making real progress (`tool_calls > 0` or files changed), resume once via `-r <session_id>`. If it stalls again on the same step, inspect `raw_log` / `git diff` and either split the task into smaller pieces or take over in the main agent.
+## 并行工作树
 
-### 3. Parallel / Isolated Execution (`--worktree`)
-
-When running multiple CodeBuddy subtasks that edit code in the same Git repo simultaneously, isolate each worker in its own git worktree:
+将不同任务交给独立命令会话，每个任务使用唯一工作树名和明确的基线分支。使用摘要里的 `workdir` 做独立 diff 和测试验收。主 Agent 负责后续整合。
 
 ```bash
-"$HOME/.gemini/config/plugins/codebuddy-executor/skills/codebuddy-executor/scripts/run_codebuddy.sh" \
-  --cwd "/path/to/repo" \
-  -w "cb-task-a" \
-  --prompt-file "/tmp/task_a.md"
+"$executor" --cwd "$repo" -w task-a --worktree-branch main --prompt-file "$task_a"
+"$executor" --cwd "$repo" -w task-b --worktree-branch main --prompt-file "$task_b"
 ```
 
-### 4. Read-Only Analysis (`--readonly`)
+`-w` 无名称时建议通过 heredoc 或 `--prompt-file` 传入任务，位置参数也可以写成 `-w -- '任务'`。如需额外目录，重复传入 `--add-dir`。相对目录按启动目录 `--cwd` 解析。
 
-For pure investigation, log analysis, or code review without risking edits:
+## 原生蜂群
+
+用户要求蜂群、团队或每个子代理负责一个章节时，使用 `--swarm`。在任务单中明确队员与交付文件，每人只写自己的文件，由 CodeBuddy 主会话汇总，调用方验收。
 
 ```bash
-"$HOME/.gemini/config/plugins/codebuddy-executor/skills/codebuddy-executor/scripts/run_codebuddy.sh" \
-  --cwd "/path/to/repo" \
-  --readonly \
-  "Trace where config overrides are merged and list file:line references."
+"$executor" --cwd "$repo" --swarm --teammate methods --teammate evaluation \
+  --prompt-file "$task_file" --timeout 900
 ```
 
-### 5. Permission Downgrade (`--no-sandbox-full-pass`)
+每个 `--teammate` 指定一个必须完成的队员。省略全部名字时，至少需要两个完成的原生队员。包装器通过流式长连接等待主会话和后台任务完成，然后核对团队记录。在摘要中查看 `swarm.members` 的状态、恢复标识和实际后端。只有队员运行后端均为独立进程时，`swarm.independent_processes` 才为真。如果任务明确要求独立进程，追加 `--require-independent`，后端不合适时返回 `swarm_backend_mismatch`。CodeBuddy 2.188.1 本机实测会把该路径的队员登记为 `in-process`。
 
-`CODEBUDDY_IS_SANDBOX=1` is enabled by default for full-access execution. If you want CodeBuddy to still block `HIGH/CRITICAL` commands for a cautious task, pass `--no-sandbox-full-pass` (or `--readonly` for pure read-only inspection).
+超时或队员漏派时，优先检查现有交付物和摘要中的 `swarm`，然后使用 `resume_hint`。续跑保留原团队名、队员名单和主会话 ID。不要把队员的会话 ID 用作团队负责人的恢复 ID。
 
-## Delegation Best Practices
+## 只读检查
 
-For a requested native swarm, run `"$SCRIPT" --cwd "$repo" --swarm --teammate methods --teammate evaluation --prompt-file "$task_file" --timeout 900`. Map each teammate to a distinct assignment and output path in the brief, and let the lead integrate the results. If no `--teammate` names are supplied, the wrapper requires at least two completed native teammates.
+```bash
+"$executor" --cwd "$repo" --readonly <<'TASK'
+检查项目入口及测试覆盖，给出具体文件和改动方案。仅做只读分析，不要更改文件。
+TASK
+```
 
-Check `swarm.members` for completion and the actual backend. Add `--require-independent` when separate OS processes are required. CodeBuddy 2.188.1 registered teammates as `in-process` during local testing. For recovery, use `resume_hint`, which preserves the original team, roster and lead session ID.
+`--readonly` 使用 CodeBuddy 的 `plan` 模式，并移除 `-y` 与子进程的 `CODEBUDDY_IS_SANDBOX`。如仅需关闭沙箱权限放行，使用 `--no-sandbox-full-pass` 或设置 `CODEBUDDY_EXECUTOR_SANDBOX_PASS=0`。两者都保留 `bypassPermissions -y`。使用 `--no-default-guardrails` 可关闭默认追加的护栏。
 
-1. **Self-contained briefs**: CodeBuddy does not share this conversation's history. Always include exact file paths, environment/venv paths, constraints, and the minimal verification command to run (avoid triggering full slow test suites unless required).
-2. **Right-sized scope**: Break large multi-phase work into 2–5 minute verifiable subtasks so each run finishes cleanly.
-3. **Mandatory verification**: After CodeBuddy returns:
-   - Check `ok`, `timed_out`, and `permission_denials` in the returned JSON.
-   - Inspect `git status` and `git diff` in the workspace before trusting claimed changes.
-   - Re-run or independently verify critical tests if the change is non-trivial.
+## 超时后续跑
+
+默认空闲超时 180 秒，收到新 JSON 事件即重新计时。使用 `--idle-timeout 0` 关闭空闲超时，使用 `--timeout` 设置总时限。心跳默认 30 秒，可用 `--heartbeat` 或 `CODEBUDDY_EXECUTOR_HEARTBEAT` 调整。进度和心跳写入 stderr，`--quiet` 关闭进度。原始 JSONL 默认写入 `/tmp/codebuddy-executor/`，可用 `--raw-log` 指定文件，或用 `--no-auto-log` 关闭自动日志。
+
+退出码是 `124` 且本次已有进展时，先检查工作目录和摘要中的 `session_id`、`last_tool` 与 `last_assistant_text`，优先在同一工作目录用 `-r` 续跑一次。可复制摘要中的 `resume_hint` 后补上续跑任务单。工作树已创建时，使用已有工作树的路径。
+
+```bash
+"$executor" --cwd "$previous_workdir" -r "$session_id" <<'TASK'
+从上次进度继续。先检查已有改动及测试现场，再完成剩余验收。避免重复执行已经生效的操作。
+TASK
+```
+
+若没有可恢复的会话或续跑仍然失败，先验收现有改动和日志，再根据剩余任务决定如何继续。

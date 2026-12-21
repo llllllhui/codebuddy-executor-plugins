@@ -4,7 +4,7 @@ Codex plugin that delegates well-scoped implementation, debugging, test-writing,
 
 ## Defaults
 
-- Model: `deepseek-v4.1-flash`
+- Model: `hy4flash`
 - Permissions: `--permission-mode bypassPermissions -y` with `CODEBUDDY_IS_SANDBOX=1`
 - Streaming: `--output-format stream-json` with live stderr progress and a JSONL raw log in `/tmp/codebuddy-executor/`
 - Timeout: 180s idle timeout (reset on every event), no hard wall-clock limit
@@ -30,8 +30,7 @@ codex plugin add codebuddy-executor@codebuddy-executor-codex
 
 - `.codex-plugin/plugin.json`: Codex plugin metadata
 - `assets/logo.svg`: plugin icon
-- `skills/codebuddy-executor/SKILL.md`: operating guide injected into the agent
-- `skills/codebuddy-executor/scripts/run_codebuddy.sh`: wrapper with stream-json monitoring, idle/total timeouts, heartbeats, session resume, and git worktree isolation
+- `skills/codebuddy-executor/`: generated copy of `core/codebuddy-executor/` (run `./scripts/sync-skills.sh` from the repo root after editing core; `SKILL.md`, `scripts/run_codebuddy.sh`, `scripts/swarm.py`)
 
 ## Environment overrides
 

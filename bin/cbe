@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# cbe — 统一命令入口：所有平台共用 core/codebuddy-executor 这一份实现。
+# 只做子命令封装与参数转发，实际执行由 core 下的 run_codebuddy.sh 完成。
+set -e
+
+CBE_VERSION="1.1.0"
+
+resolve_self() {
+  local source="${BASH_SOURCE[0]}" dir
+  while [ -L "$source" ]; do
+    dir="$(cd -P "$(dirname "$source")" && pwd)"
+    source="$(readlink "$source")"
+    case "$source" in
+      /*) ;;
+      *) source="$dir/$source" ;;
+    esac
+  done
+  cd -P "$(dirname "$source")/.." && pwd
+}
+
+usage() {
+  cat <<'EOF'
+用法: cbe [命令] [参数...]
+
+命令:
+  run        执行任务（默认；省略命令时等价）
+  readonly   只读分析（追加 --readonly：plan 模式，不加 -y）
+  swarm      原生蜂群/团队（追加 --swarm）
+  resume     恢复会话：cbe resume <session_id> [参数...]
+  version    显示版本、仓库位置与实现路径
+  help       显示本帮助
+
+任务输入与 run_codebuddy.sh 一致:
+  位置参数 / --prompt-file <path> / stdin（heredoc）
+
+常用参数（其余原样透传）:
+  --cwd <dir>                CodeBuddy 启动目录
+  --model <id>               模型（默认 hy4flash）
+  --prompt-file <path>       从文件读取任务单
+  -w [name]                  在独立 git worktree 中执行
+  --worktree-branch <branch> worktree 基线分支
+  --add-dir <dir>            追加可访问目录（可重复）
+  --idle-timeout <sec>       空闲超时（默认 180，0 关闭）
+  --timeout <sec>            总超时（默认 0 不限制）
+  --format json|text         stdout 摘要格式（默认 json）
+  --raw-log <path>           原始 JSONL 日志路径（默认 /tmp/codebuddy-executor/）
+  --quiet                    关闭 stderr 进度与心跳
+
+兼容说明:
+  --engine <name>            已废弃，仅为兼容旧调用保留并被忽略；
+                             Codex / Antigravity / WorkBuddy 共用同一份实现。
+  CBE_ENGINE                 同上，不再生效。
+
+实现: core/codebuddy-executor/scripts/run_codebuddy.sh
+
+示例:
+  cbe --cwd "$repo" "修复 auth 模块的测试"
+  cbe readonly --cwd "$repo" "梳理项目入口与测试覆盖"
+  cbe resume "$session_id" --cwd "$repo" "从上次进度继续"
+  cbe swarm --cwd "$repo" --teammate methods --prompt-file task.md --timeout 900
+
+输出:
+  stdout 只输出一行紧凑 JSON 摘要（ok、session_id、result、resume_hint 等）；
+  进度、心跳与工具调用写到 stderr。
+EOF
+}
+
+ROOT="$(resolve_self)"
+args=()
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --engine)
+      if [ $# -lt 2 ]; then
+        echo "cbe: --engine 需要一个值（workbuddy|codex|antigravity）" >&2
+        exit 2
+      fi
+      ENGINE="$2"
+      shift 2
+      ;;
+    --engine=*)
+      ENGINE="${1#*=}"
+      shift
+      ;;
+    *)
+      args+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [ -n "${ENGINE:-}" ]; then
+  case "$ENGINE" in
+    workbuddy|codex|antigravity)
+      ;;
+    *)
+      echo "cbe: 未知引擎 '$ENGINE'（已废弃参数；可选 workbuddy、codex、antigravity）" >&2
+      exit 2
+      ;;
+  esac
+fi
+
+cmd="run"
+if [ ${#args[@]} -gt 0 ]; then
+  case "${args[0]}" in
+    help|-h|--help)
+      cmd="help"
+      ;;
+    version|--version)
+      cmd="version"
+      ;;
+    run|readonly|swarm|resume)
+      cmd="${args[0]}"
+      args=("${args[@]:1}")
+      ;;
+  esac
+fi
+
+case "$cmd" in
+  help)
+    usage
+    exit 0
+    ;;
+  version)
+    rev=""
+    if command -v git >/dev/null 2>&1 && git -C "$ROOT" rev-parse --short HEAD >/dev/null 2>&1; then
+      rev=" (git $(git -C "$ROOT" rev-parse --short HEAD))"
+    fi
+    echo "cbe $CBE_VERSION$rev"
+    echo "root: $ROOT"
+    echo "implementation: core/codebuddy-executor/scripts/run_codebuddy.sh"
+    exit 0
+    ;;
+esac
+
+SCRIPT="$ROOT/core/codebuddy-executor/scripts/run_codebuddy.sh"
+if [ ! -x "$SCRIPT" ]; then
+  echo "cbe: 找不到可执行脚本 $SCRIPT" >&2
+  exit 1
+fi
+
+forward=()
+case "$cmd" in
+  run)
+    ;;
+  readonly)
+    forward+=(--readonly)
+    ;;
+  swarm)
+    forward+=(--swarm)
+    ;;
+  resume)
+    if [ ${#args[@]} -lt 1 ] || [ -z "${args[0]}" ] || [ "${args[0]#-}" != "${args[0]}" ]; then
+      echo "cbe: resume 需要 session_id，例如 cbe resume <session_id> --cwd <dir> \"继续任务\"" >&2
+      exit 2
+    fi
+    forward+=(-r "${args[0]}")
+    args=("${args[@]:1}")
+    ;;
+esac
+
+exec "$SCRIPT" "${forward[@]}" "${args[@]}"
